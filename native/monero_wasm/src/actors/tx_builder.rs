@@ -486,366 +486,154 @@ impl Notifiable<BuildTransaction> for TxBuilderActor {
             tx_error_response("Wallet actor not initialized".to_string()).send_signal_to_dart();
             return;
         };
-        {
-            {
-                {
-                    let node_url = msg.node_url;
-                    let seed = msg.seed;
-                    let passphrase = msg.passphrase;
-                    let network = msg.network;
-                    let recipients = msg.recipients;
-                    let selected_outputs = msg.selected_outputs;
-                    let subtract_fee = msg.subtract_fee;
+        let node_url = msg.node_url;
+        let seed = msg.seed;
+        let passphrase = msg.passphrase;
+        let network = msg.network;
+        let recipients = msg.recipients;
+        let selected_outputs = msg.selected_outputs;
+        let subtract_fee = msg.subtract_fee;
 
-                    spawn_local(async move {
-                        // Query fresh daemon height to avoid stale core_state
-                        let fresh_daemon_height =
-                            crate::core_rpc::get_daemon_height(&node_url).await;
+        spawn_local(async move {
+            // Query fresh daemon height to avoid stale core_state
+            let fresh_daemon_height = crate::core_rpc::get_daemon_height(&node_url).await;
 
-                        // The wallet state is this build's from here until it has
-                        // answered: inputs are chosen from the outputs it holds now, and
-                        // the core records and stores their rings in it.
-                        let mut state = wallet_state.lock().await;
-                        let wallet_data = wallet_snapshot(&state);
-                        let stored_daemon_height = state.daemon_height;
-                        let daemon_height = match fresh_daemon_height {
-                            Ok(h) => {
-                                log::info!(
-                                    "[BuildTx] Fresh daemon height: {}, stored: {}",
-                                    h,
-                                    stored_daemon_height
-                                );
-                                h.max(stored_daemon_height)
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    "[BuildTx] Failed to get daemon height: {}, using stored: {}",
-                                    e,
-                                    stored_daemon_height
-                                );
-                                stored_daemon_height
-                            }
-                        };
-
-                        let num_outputs = wallet_data.outputs.len();
-                        let num_spent = wallet_data.outputs.iter().filter(|o| o.spent).count();
-                        let num_spendable = wallet_data
-                            .outputs
-                            .iter()
-                            .filter(|o| monero_rust::is_spendable(o, daemon_height))
-                            .count();
-                        log::info!(
-                            "[BuildTx] outputs={}, spent={}, spendable={}, daemon_height={}",
-                            num_outputs,
-                            num_spent,
-                            num_spendable,
-                            daemon_height
-                        );
-
-                        let total_send_amount: u64 = recipients.iter().map(|(_, amt)| amt).sum();
-
-                        let excluded = if wallet_data.pending_key_images.is_empty() {
-                            None
-                        } else {
-                            Some(&wallet_data.pending_key_images)
-                        };
-
-                        let num_recipients = recipients.len();
-
-                        // Single-recipient subtract_fee: always use sweep_all.
-                        // sweep_all computes the exact fee from the RPC fee rate and
-                        // transaction weight, avoiding any constant-vs-RPC fee mismatch.
-                        if subtract_fee && recipients.len() == 1 {
-                            let prepared = match monero_rust::prepare_sweep_inputs(
-                                &wallet_data.outputs,
-                                daemon_height,
-                                selected_outputs.as_deref(),
-                                excluded,
-                            ) {
-                                Ok(p) => p,
-                                Err(error_msg) => {
-                                    tx_error_response(error_msg).send_signal_to_dart();
-                                    return;
-                                }
-                            };
-
-                            let spent_hashes = prepared.spent_output_keys;
-
-                            match crate::core_rpc::sweep_all(
-                                &node_url,
-                                &seed,
-                                &network,
-                                prepared.stored_outputs,
-                                &recipients[0].0,
-                                &passphrase,
-                                &mut state,
-                            )
-                            .await
-                            {
-                                Ok(result) => {
-                                    let change_outputs: Vec<ChangeOutput> = result
-                                        .change_outputs
-                                        .into_iter()
-                                        .map(|c| ChangeOutput {
-                                            tx_hash: c.tx_hash,
-                                            output_index: c.output_index.into(),
-                                            amount: c.amount,
-                                            amount_xmr: crate::signals::format_xmr_amount(c.amount),
-                                            key: c.key,
-                                            key_offset: c.key_offset,
-                                            commitment_mask: c.commitment_mask,
-                                            subaddress_index: c.subaddress_index,
-                                            received_output_bytes: c.received_output_bytes,
-                                            key_image: c.key_image,
-                                        })
-                                        .collect();
-
-                                    TransactionCreatedResponse {
-                                        success: true,
-                                        error: None,
-                                        error_code: None,
-                                        error_hint: None,
-                                        error_transient: None,
-                                        tx_id: result.tx_id,
-                                        fee: result.fee,
-                                        tx_blob: Some(result.tx_blob),
-                                        tx_key: Some(result.tx_key),
-                                        tx_key_additional: result.tx_key_additional,
-                                        spent_output_hashes: spent_hashes,
-                                        change_outputs,
-                                    }
-                                    .send_signal_to_dart();
-                                }
-                                Err(e) => {
-                                    tx_error_response(format!(
-                                        "Transaction building failed: {}",
-                                        e
-                                    ))
-                                    .send_signal_to_dart();
-                                }
-                            }
-                            return;
-                        }
-
-                        // Multi-recipient or non-subtract_fee: normal coin selection
-                        let prepared = if subtract_fee {
-                            // Multi-recipient subtract_fee: try normal selection, fall back to sweep
-                            match monero_rust::prepare_send_inputs(
-                                &wallet_data.outputs,
-                                daemon_height,
-                                total_send_amount,
-                                num_recipients,
-                                selected_outputs.as_deref(),
-                                excluded,
-                            ) {
-                                Ok(p) => p,
-                                Err(_) => {
-                                    match monero_rust::prepare_sweep_inputs(
-                                        &wallet_data.outputs,
-                                        daemon_height,
-                                        selected_outputs.as_deref(),
-                                        excluded,
-                                    ) {
-                                        Ok(p) => p,
-                                        Err(error_msg) => {
-                                            tx_error_response(error_msg).send_signal_to_dart();
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            match monero_rust::prepare_send_inputs(
-                                &wallet_data.outputs,
-                                daemon_height,
-                                total_send_amount,
-                                num_recipients,
-                                selected_outputs.as_deref(),
-                                excluded,
-                            ) {
-                                Ok(p) => p,
-                                Err(error_msg) => {
-                                    tx_error_response(error_msg).send_signal_to_dart();
-                                    return;
-                                }
-                            }
-                        };
-
-                        let spent_hashes = prepared.spent_output_keys;
-
-                        // Adjust amounts if subtract_fee (multi-recipient only at this point)
-                        let final_recipients = if subtract_fee {
-                            let adjusted = monero_rust::adjust_recipients_for_fee(
-                                &recipients,
-                                prepared.estimated_fee,
-                            );
-                            if adjusted.iter().any(|(_, amt)| *amt == 0) {
-                                tx_error_response(
-                                    "Recipient amount(s) too small to cover the fee after subtraction".to_string()
-                                ).send_signal_to_dart();
-                                return;
-                            }
-                            adjusted
-                        } else {
-                            recipients
-                        };
-
-                        match crate::core_rpc::create_transaction(
-                            &node_url,
-                            &seed,
-                            &network,
-                            prepared.stored_outputs.clone(),
-                            &final_recipients,
-                            &passphrase,
-                            &mut state,
-                        )
-                        .await
-                        {
-                            Ok(result) => {
-                                let change_outputs: Vec<ChangeOutput> = result
-                                    .change_outputs
-                                    .into_iter()
-                                    .map(|c| ChangeOutput {
-                                        tx_hash: c.tx_hash,
-                                        output_index: c.output_index,
-                                        amount: c.amount,
-                                        amount_xmr: crate::signals::format_xmr_amount(c.amount),
-                                        key: c.key,
-                                        key_offset: c.key_offset,
-                                        commitment_mask: c.commitment_mask,
-                                        subaddress_index: c.subaddress_index,
-                                        received_output_bytes: c.received_output_bytes,
-                                        key_image: c.key_image,
-                                    })
-                                    .collect();
-
-                                TransactionCreatedResponse {
-                                    success: true,
-                                    error: None,
-                                    error_code: None,
-                                    error_hint: None,
-                                    error_transient: None,
-                                    tx_id: result.tx_id,
-                                    fee: result.fee,
-                                    tx_blob: Some(result.tx_blob),
-                                    tx_key: Some(result.tx_key),
-                                    tx_key_additional: result.tx_key_additional,
-                                    spent_output_hashes: spent_hashes,
-                                    change_outputs,
-                                }
-                                .send_signal_to_dart();
-                            }
-                            Err(e)
-                                if subtract_fee
-                                    && e.contains("dust")
-                                    && final_recipients.len() == 1 =>
-                            {
-                                // Redirect single-recipient dust change to sweep_all
-                                match crate::core_rpc::sweep_all(
-                                    &node_url,
-                                    &seed,
-                                    &network,
-                                    prepared.stored_outputs,
-                                    &final_recipients[0].0,
-                                    &passphrase,
-                                    &mut state,
-                                )
-                                .await
-                                {
-                                    Ok(result) => {
-                                        let change_outputs: Vec<ChangeOutput> = result
-                                            .change_outputs
-                                            .into_iter()
-                                            .map(|c| ChangeOutput {
-                                                tx_hash: c.tx_hash,
-                                                output_index: c.output_index.into(),
-                                                amount: c.amount,
-                                                amount_xmr: crate::signals::format_xmr_amount(
-                                                    c.amount,
-                                                ),
-                                                key: c.key,
-                                                key_offset: c.key_offset,
-                                                commitment_mask: c.commitment_mask,
-                                                subaddress_index: c.subaddress_index,
-                                                received_output_bytes: c.received_output_bytes,
-                                                key_image: c.key_image,
-                                            })
-                                            .collect();
-
-                                        TransactionCreatedResponse {
-                                            success: true,
-                                            error: None,
-                                            error_code: None,
-                                            error_hint: None,
-                                            error_transient: None,
-                                            tx_id: result.tx_id,
-                                            fee: result.fee,
-                                            tx_blob: Some(result.tx_blob),
-                                            tx_key: Some(result.tx_key),
-                                            tx_key_additional: result.tx_key_additional,
-                                            spent_output_hashes: spent_hashes,
-                                            change_outputs,
-                                        }
-                                        .send_signal_to_dart();
-                                    }
-                                    Err(e2) => {
-                                        tx_error_response(format!(
-                                            "Transaction building failed: {}",
-                                            e2
-                                        ))
-                                        .send_signal_to_dart();
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tx_error_response(format!("Transaction building failed: {}", e))
-                                    .send_signal_to_dart();
-                            }
-                        }
-                    });
+            // The wallet state is this build's from here until it has
+            // answered: inputs are chosen from the outputs it holds now, and
+            // the core records and stores their rings in it.
+            let mut state = wallet_state.lock().await;
+            let wallet_data = wallet_snapshot(&state);
+            let stored_daemon_height = state.daemon_height;
+            let daemon_height = match fresh_daemon_height {
+                Ok(h) => {
+                    log::info!(
+                        "[BuildTx] Fresh daemon height: {}, stored: {}",
+                        h,
+                        stored_daemon_height
+                    );
+                    h.max(stored_daemon_height)
                 }
-            }
-        }
-    }
-}
+                Err(e) => {
+                    log::warn!(
+                        "[BuildTx] Failed to get daemon height: {}, using stored: {}",
+                        e,
+                        stored_daemon_height
+                    );
+                    stored_daemon_height
+                }
+            };
 
-#[async_trait]
-impl Notifiable<SweepAll> for TxBuilderActor {
-    async fn notify(&mut self, msg: SweepAll, _ctx: &Context<Self>) {
-        let Some(wallet_state) = self.wallet_state.clone() else {
-            tx_error_response("Wallet actor not initialized".to_string()).send_signal_to_dart();
-            return;
-        };
-        {
-            {
+            let num_outputs = wallet_data.outputs.len();
+            let num_spent = wallet_data.outputs.iter().filter(|o| o.spent).count();
+            let num_spendable = wallet_data
+                .outputs
+                .iter()
+                .filter(|o| monero_rust::is_spendable(o, daemon_height))
+                .count();
+            log::info!(
+                "[BuildTx] outputs={}, spent={}, spendable={}, daemon_height={}",
+                num_outputs,
+                num_spent,
+                num_spendable,
+                daemon_height
+            );
+
+            let total_send_amount: u64 = recipients.iter().map(|(_, amt)| amt).sum();
+
+            let excluded = if wallet_data.pending_key_images.is_empty() {
+                None
+            } else {
+                Some(&wallet_data.pending_key_images)
+            };
+
+            let num_recipients = recipients.len();
+
+            // Single-recipient subtract_fee: always use sweep_all.
+            // sweep_all computes the exact fee from the RPC fee rate and
+            // transaction weight, avoiding any constant-vs-RPC fee mismatch.
+            if subtract_fee && recipients.len() == 1 {
+                let prepared = match monero_rust::prepare_sweep_inputs(
+                    &wallet_data.outputs,
+                    daemon_height,
+                    selected_outputs.as_deref(),
+                    excluded,
+                ) {
+                    Ok(p) => p,
+                    Err(error_msg) => {
+                        tx_error_response(error_msg).send_signal_to_dart();
+                        return;
+                    }
+                };
+
+                let spent_hashes = prepared.spent_output_keys;
+
+                match crate::core_rpc::sweep_all(
+                    &node_url,
+                    &seed,
+                    &network,
+                    prepared.stored_outputs,
+                    &recipients[0].0,
+                    &passphrase,
+                    &mut state,
+                )
+                .await
                 {
-                    let node_url = msg.node_url;
-                    let seed = msg.seed;
-                    let passphrase = msg.passphrase;
-                    let network = msg.network;
-                    let destination = msg.destination_address;
-                    let selected_outputs = msg.selected_outputs;
+                    Ok(result) => {
+                        let change_outputs: Vec<ChangeOutput> = result
+                            .change_outputs
+                            .into_iter()
+                            .map(|c| ChangeOutput {
+                                tx_hash: c.tx_hash,
+                                output_index: c.output_index.into(),
+                                amount: c.amount,
+                                amount_xmr: crate::signals::format_xmr_amount(c.amount),
+                                key: c.key,
+                                key_offset: c.key_offset,
+                                commitment_mask: c.commitment_mask,
+                                subaddress_index: c.subaddress_index,
+                                received_output_bytes: c.received_output_bytes,
+                                key_image: c.key_image,
+                            })
+                            .collect();
 
-                    spawn_local(async move {
-                        // Query fresh daemon height to avoid stale core_state
-                        let fresh_daemon_height =
-                            crate::core_rpc::get_daemon_height(&node_url).await;
+                        TransactionCreatedResponse {
+                            success: true,
+                            error: None,
+                            error_code: None,
+                            error_hint: None,
+                            error_transient: None,
+                            tx_id: result.tx_id,
+                            fee: result.fee,
+                            tx_blob: Some(result.tx_blob),
+                            tx_key: Some(result.tx_key),
+                            tx_key_additional: result.tx_key_additional,
+                            spent_output_hashes: spent_hashes,
+                            change_outputs,
+                        }
+                        .send_signal_to_dart();
+                    }
+                    Err(e) => {
+                        tx_error_response(format!("Transaction building failed: {}", e))
+                            .send_signal_to_dart();
+                    }
+                }
+                return;
+            }
 
-                        // As for a send: the state is this build's until it has answered.
-                        let mut state = wallet_state.lock().await;
-                        let wallet_data = wallet_snapshot(&state);
-                        let stored_daemon_height = state.daemon_height;
-                        let daemon_height = match fresh_daemon_height {
-                            Ok(h) => h.max(stored_daemon_height),
-                            Err(_) => stored_daemon_height,
-                        };
-
-                        let excluded = if wallet_data.pending_key_images.is_empty() {
-                            None
-                        } else {
-                            Some(&wallet_data.pending_key_images)
-                        };
-                        let prepared = match monero_rust::prepare_sweep_inputs(
+            // Multi-recipient or non-subtract_fee: normal coin selection
+            let prepared = if subtract_fee {
+                // Multi-recipient subtract_fee: try normal selection, fall back to sweep
+                match monero_rust::prepare_send_inputs(
+                    &wallet_data.outputs,
+                    daemon_height,
+                    total_send_amount,
+                    num_recipients,
+                    selected_outputs.as_deref(),
+                    excluded,
+                ) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        match monero_rust::prepare_sweep_inputs(
                             &wallet_data.outputs,
                             daemon_height,
                             selected_outputs.as_deref(),
@@ -856,63 +644,249 @@ impl Notifiable<SweepAll> for TxBuilderActor {
                                 tx_error_response(error_msg).send_signal_to_dart();
                                 return;
                             }
-                        };
-
-                        let spent_output_hashes = prepared.spent_output_keys;
-
-                        match crate::core_rpc::sweep_all(
-                            &node_url,
-                            &seed,
-                            &network,
-                            prepared.stored_outputs,
-                            &destination,
-                            &passphrase,
-                            &mut state,
-                        )
-                        .await
-                        {
-                            Ok(result) => {
-                                let change_outputs: Vec<crate::signals::ChangeOutput> = result
-                                    .change_outputs
-                                    .into_iter()
-                                    .map(|c| crate::signals::ChangeOutput {
-                                        tx_hash: c.tx_hash,
-                                        output_index: c.output_index.into(),
-                                        amount: c.amount,
-                                        amount_xmr: crate::signals::format_xmr_amount(c.amount),
-                                        key: c.key,
-                                        key_offset: c.key_offset,
-                                        commitment_mask: c.commitment_mask,
-                                        subaddress_index: c.subaddress_index,
-                                        received_output_bytes: c.received_output_bytes,
-                                        key_image: c.key_image,
-                                    })
-                                    .collect();
-
-                                TransactionCreatedResponse {
-                                    success: true,
-                                    error: None,
-                                    error_code: None,
-                                    error_hint: None,
-                                    error_transient: None,
-                                    tx_id: result.tx_id,
-                                    fee: result.fee,
-                                    tx_blob: Some(result.tx_blob),
-                                    tx_key: Some(result.tx_key),
-                                    tx_key_additional: result.tx_key_additional,
-                                    spent_output_hashes,
-                                    change_outputs,
-                                }
-                                .send_signal_to_dart();
-                            }
-                            Err(e) => {
-                                tx_error_response(e).send_signal_to_dart();
-                            }
                         }
-                    });
+                    }
+                }
+            } else {
+                match monero_rust::prepare_send_inputs(
+                    &wallet_data.outputs,
+                    daemon_height,
+                    total_send_amount,
+                    num_recipients,
+                    selected_outputs.as_deref(),
+                    excluded,
+                ) {
+                    Ok(p) => p,
+                    Err(error_msg) => {
+                        tx_error_response(error_msg).send_signal_to_dart();
+                        return;
+                    }
+                }
+            };
+
+            let spent_hashes = prepared.spent_output_keys;
+
+            // Adjust amounts if subtract_fee (multi-recipient only at this point)
+            let final_recipients = if subtract_fee {
+                let adjusted =
+                    monero_rust::adjust_recipients_for_fee(&recipients, prepared.estimated_fee);
+                if adjusted.iter().any(|(_, amt)| *amt == 0) {
+                    tx_error_response(
+                        "Recipient amount(s) too small to cover the fee after subtraction"
+                            .to_string(),
+                    )
+                    .send_signal_to_dart();
+                    return;
+                }
+                adjusted
+            } else {
+                recipients
+            };
+
+            match crate::core_rpc::create_transaction(
+                &node_url,
+                &seed,
+                &network,
+                prepared.stored_outputs.clone(),
+                &final_recipients,
+                &passphrase,
+                &mut state,
+            )
+            .await
+            {
+                Ok(result) => {
+                    let change_outputs: Vec<ChangeOutput> = result
+                        .change_outputs
+                        .into_iter()
+                        .map(|c| ChangeOutput {
+                            tx_hash: c.tx_hash,
+                            output_index: c.output_index,
+                            amount: c.amount,
+                            amount_xmr: crate::signals::format_xmr_amount(c.amount),
+                            key: c.key,
+                            key_offset: c.key_offset,
+                            commitment_mask: c.commitment_mask,
+                            subaddress_index: c.subaddress_index,
+                            received_output_bytes: c.received_output_bytes,
+                            key_image: c.key_image,
+                        })
+                        .collect();
+
+                    TransactionCreatedResponse {
+                        success: true,
+                        error: None,
+                        error_code: None,
+                        error_hint: None,
+                        error_transient: None,
+                        tx_id: result.tx_id,
+                        fee: result.fee,
+                        tx_blob: Some(result.tx_blob),
+                        tx_key: Some(result.tx_key),
+                        tx_key_additional: result.tx_key_additional,
+                        spent_output_hashes: spent_hashes,
+                        change_outputs,
+                    }
+                    .send_signal_to_dart();
+                }
+                Err(e) if subtract_fee && e.contains("dust") && final_recipients.len() == 1 => {
+                    // Redirect single-recipient dust change to sweep_all
+                    match crate::core_rpc::sweep_all(
+                        &node_url,
+                        &seed,
+                        &network,
+                        prepared.stored_outputs,
+                        &final_recipients[0].0,
+                        &passphrase,
+                        &mut state,
+                    )
+                    .await
+                    {
+                        Ok(result) => {
+                            let change_outputs: Vec<ChangeOutput> = result
+                                .change_outputs
+                                .into_iter()
+                                .map(|c| ChangeOutput {
+                                    tx_hash: c.tx_hash,
+                                    output_index: c.output_index.into(),
+                                    amount: c.amount,
+                                    amount_xmr: crate::signals::format_xmr_amount(c.amount),
+                                    key: c.key,
+                                    key_offset: c.key_offset,
+                                    commitment_mask: c.commitment_mask,
+                                    subaddress_index: c.subaddress_index,
+                                    received_output_bytes: c.received_output_bytes,
+                                    key_image: c.key_image,
+                                })
+                                .collect();
+
+                            TransactionCreatedResponse {
+                                success: true,
+                                error: None,
+                                error_code: None,
+                                error_hint: None,
+                                error_transient: None,
+                                tx_id: result.tx_id,
+                                fee: result.fee,
+                                tx_blob: Some(result.tx_blob),
+                                tx_key: Some(result.tx_key),
+                                tx_key_additional: result.tx_key_additional,
+                                spent_output_hashes: spent_hashes,
+                                change_outputs,
+                            }
+                            .send_signal_to_dart();
+                        }
+                        Err(e2) => {
+                            tx_error_response(format!("Transaction building failed: {}", e2))
+                                .send_signal_to_dart();
+                        }
+                    }
+                }
+                Err(e) => {
+                    tx_error_response(format!("Transaction building failed: {}", e))
+                        .send_signal_to_dart();
                 }
             }
-        }
+        });
+    }
+}
+
+#[async_trait]
+impl Notifiable<SweepAll> for TxBuilderActor {
+    async fn notify(&mut self, msg: SweepAll, _ctx: &Context<Self>) {
+        let Some(wallet_state) = self.wallet_state.clone() else {
+            tx_error_response("Wallet actor not initialized".to_string()).send_signal_to_dart();
+            return;
+        };
+        let node_url = msg.node_url;
+        let seed = msg.seed;
+        let passphrase = msg.passphrase;
+        let network = msg.network;
+        let destination = msg.destination_address;
+        let selected_outputs = msg.selected_outputs;
+
+        spawn_local(async move {
+            // Query fresh daemon height to avoid stale core_state
+            let fresh_daemon_height = crate::core_rpc::get_daemon_height(&node_url).await;
+
+            // As for a send: the state is this build's until it has answered.
+            let mut state = wallet_state.lock().await;
+            let wallet_data = wallet_snapshot(&state);
+            let stored_daemon_height = state.daemon_height;
+            let daemon_height = match fresh_daemon_height {
+                Ok(h) => h.max(stored_daemon_height),
+                Err(_) => stored_daemon_height,
+            };
+
+            let excluded = if wallet_data.pending_key_images.is_empty() {
+                None
+            } else {
+                Some(&wallet_data.pending_key_images)
+            };
+            let prepared = match monero_rust::prepare_sweep_inputs(
+                &wallet_data.outputs,
+                daemon_height,
+                selected_outputs.as_deref(),
+                excluded,
+            ) {
+                Ok(p) => p,
+                Err(error_msg) => {
+                    tx_error_response(error_msg).send_signal_to_dart();
+                    return;
+                }
+            };
+
+            let spent_output_hashes = prepared.spent_output_keys;
+
+            match crate::core_rpc::sweep_all(
+                &node_url,
+                &seed,
+                &network,
+                prepared.stored_outputs,
+                &destination,
+                &passphrase,
+                &mut state,
+            )
+            .await
+            {
+                Ok(result) => {
+                    let change_outputs: Vec<crate::signals::ChangeOutput> = result
+                        .change_outputs
+                        .into_iter()
+                        .map(|c| crate::signals::ChangeOutput {
+                            tx_hash: c.tx_hash,
+                            output_index: c.output_index.into(),
+                            amount: c.amount,
+                            amount_xmr: crate::signals::format_xmr_amount(c.amount),
+                            key: c.key,
+                            key_offset: c.key_offset,
+                            commitment_mask: c.commitment_mask,
+                            subaddress_index: c.subaddress_index,
+                            received_output_bytes: c.received_output_bytes,
+                            key_image: c.key_image,
+                        })
+                        .collect();
+
+                    TransactionCreatedResponse {
+                        success: true,
+                        error: None,
+                        error_code: None,
+                        error_hint: None,
+                        error_transient: None,
+                        tx_id: result.tx_id,
+                        fee: result.fee,
+                        tx_blob: Some(result.tx_blob),
+                        tx_key: Some(result.tx_key),
+                        tx_key_additional: result.tx_key_additional,
+                        spent_output_hashes,
+                        change_outputs,
+                    }
+                    .send_signal_to_dart();
+                }
+                Err(e) => {
+                    tx_error_response(e).send_signal_to_dart();
+                }
+            }
+        });
     }
 }
 
@@ -1022,120 +996,114 @@ impl Notifiable<BroadcastTransaction> for TxBuilderActor {
 impl Notifiable<CreateUnsignedTx> for TxBuilderActor {
     async fn notify(&mut self, msg: CreateUnsignedTx, _ctx: &Context<Self>) {
         if let Some(wallet_state) = self.wallet_state.clone() {
-            {
-                {
-                    let node_url = msg.node_url;
-                    let view_key_hex = msg.view_key_hex;
-                    let pub_spend_key_hex = msg.pub_spend_key_hex;
-                    let network = msg.network;
-                    let recipients = msg.recipients;
-                    let selected_outputs = msg.selected_outputs;
-                    let max_fee_per_weight = msg.max_fee_per_weight;
+            let node_url = msg.node_url;
+            let view_key_hex = msg.view_key_hex;
+            let pub_spend_key_hex = msg.pub_spend_key_hex;
+            let network = msg.network;
+            let recipients = msg.recipients;
+            let selected_outputs = msg.selected_outputs;
+            let max_fee_per_weight = msg.max_fee_per_weight;
 
-                    spawn_local(async move {
-                        let queried_daemon_height =
-                            crate::core_rpc::get_daemon_height(&node_url).await;
+            spawn_local(async move {
+                let queried_daemon_height = crate::core_rpc::get_daemon_height(&node_url).await;
 
-                        // As for a send: the state is this build's until it has answered.
-                        let mut state = wallet_state.lock().await;
-                        let wallet_data = wallet_snapshot(&state);
-                        let daemon_height = state.daemon_height;
-                        let fresh_daemon_height = match queried_daemon_height {
-                            Ok(h) => h.max(daemon_height),
-                            Err(_) => daemon_height,
-                        };
+                // As for a send: the state is this build's until it has answered.
+                let mut state = wallet_state.lock().await;
+                let wallet_data = wallet_snapshot(&state);
+                let daemon_height = state.daemon_height;
+                let fresh_daemon_height = match queried_daemon_height {
+                    Ok(h) => h.max(daemon_height),
+                    Err(_) => daemon_height,
+                };
 
-                        let stored_outputs: Vec<monero_rust::tx_builder::StoredOutputData> =
-                            wallet_data
-                                .outputs
-                                .iter()
-                                .filter(|o| {
-                                    if o.spent {
-                                        return false;
-                                    }
-                                    if o.frozen {
-                                        return false;
-                                    }
-                                    if !monero_rust::is_spendable(o, fresh_daemon_height) {
-                                        return false;
-                                    }
-                                    if wallet_data.pending_key_images.contains(&o.key_image) {
-                                        return false;
-                                    }
-                                    if let Some(ref sel) = selected_outputs {
-                                        let key = format!("{}:{}", o.tx_hash, o.output_index);
-                                        return sel.contains(&key);
-                                    }
-                                    true
-                                })
-                                .map(monero_rust::tx_builder::StoredOutputData::from)
-                                .collect();
-
-                        if stored_outputs.is_empty() {
-                            UnsignedTransactionCreatedResponse {
-                                success: false,
-                                error: Some("No spendable outputs available".to_string()),
-                                error_code: None,
-                                error_hint: None,
-                                error_transient: None,
-                                unsigned_tx_hex: None,
-                                fee: 0,
-                                recipients: vec![],
-                            }
-                            .send_signal_to_dart();
-                            return;
+                let stored_outputs: Vec<monero_rust::tx_builder::StoredOutputData> = wallet_data
+                    .outputs
+                    .iter()
+                    .filter(|o| {
+                        if o.spent {
+                            return false;
                         }
-
-                        match crate::core_rpc::create_unsigned_transaction(
-                            &node_url,
-                            &view_key_hex,
-                            &pub_spend_key_hex,
-                            &network,
-                            stored_outputs,
-                            &recipients,
-                            max_fee_per_weight,
-                            &mut state,
-                        )
-                        .await
-                        {
-                            Ok(result) => {
-                                UnsignedTransactionCreatedResponse {
-                                    success: true,
-                                    error: None,
-                                    error_code: None,
-                                    error_hint: None,
-                                    error_transient: None,
-                                    unsigned_tx_hex: Some(result.unsigned_tx_hex),
-                                    fee: result.fee,
-                                    recipients: result
-                                        .recipients
-                                        .iter()
-                                        .map(|(addr, amt)| Recipient {
-                                            address: addr.clone(),
-                                            amount: *amt,
-                                        })
-                                        .collect(),
-                                }
-                                .send_signal_to_dart();
-                            }
-                            Err(e) => {
-                                let err = ErrorResponse::from_string(&e);
-                                UnsignedTransactionCreatedResponse {
-                                    success: false,
-                                    error: Some(e),
-                                    error_code: Some(err.code),
-                                    error_hint: err.hint,
-                                    error_transient: Some(err.transient),
-                                    unsigned_tx_hex: None,
-                                    fee: 0,
-                                    recipients: vec![],
-                                }
-                                .send_signal_to_dart();
-                            }
+                        if o.frozen {
+                            return false;
                         }
-                    });
+                        if !monero_rust::is_spendable(o, fresh_daemon_height) {
+                            return false;
+                        }
+                        if wallet_data.pending_key_images.contains(&o.key_image) {
+                            return false;
+                        }
+                        if let Some(ref sel) = selected_outputs {
+                            let key = format!("{}:{}", o.tx_hash, o.output_index);
+                            return sel.contains(&key);
+                        }
+                        true
+                    })
+                    .map(monero_rust::tx_builder::StoredOutputData::from)
+                    .collect();
+
+                if stored_outputs.is_empty() {
+                    UnsignedTransactionCreatedResponse {
+                        success: false,
+                        error: Some("No spendable outputs available".to_string()),
+                        error_code: None,
+                        error_hint: None,
+                        error_transient: None,
+                        unsigned_tx_hex: None,
+                        fee: 0,
+                        recipients: vec![],
+                    }
+                    .send_signal_to_dart();
+                    return;
                 }
-            }
+
+                match crate::core_rpc::create_unsigned_transaction(
+                    &node_url,
+                    &view_key_hex,
+                    &pub_spend_key_hex,
+                    &network,
+                    stored_outputs,
+                    &recipients,
+                    max_fee_per_weight,
+                    &mut state,
+                )
+                .await
+                {
+                    Ok(result) => {
+                        UnsignedTransactionCreatedResponse {
+                            success: true,
+                            error: None,
+                            error_code: None,
+                            error_hint: None,
+                            error_transient: None,
+                            unsigned_tx_hex: Some(result.unsigned_tx_hex),
+                            fee: result.fee,
+                            recipients: result
+                                .recipients
+                                .iter()
+                                .map(|(addr, amt)| Recipient {
+                                    address: addr.clone(),
+                                    amount: *amt,
+                                })
+                                .collect(),
+                        }
+                        .send_signal_to_dart();
+                    }
+                    Err(e) => {
+                        let err = ErrorResponse::from_string(&e);
+                        UnsignedTransactionCreatedResponse {
+                            success: false,
+                            error: Some(e),
+                            error_code: Some(err.code),
+                            error_hint: err.hint,
+                            error_transient: Some(err.transient),
+                            unsigned_tx_hex: None,
+                            fee: 0,
+                            recipients: vec![],
+                        }
+                        .send_signal_to_dart();
+                    }
+                }
+            });
         } else {
             UnsignedTransactionCreatedResponse {
                 success: false,

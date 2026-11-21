@@ -314,6 +314,8 @@ pub(crate) async fn broadcast_transaction(
     }
 }
 
+// One argument more than the lint allows, as the core function this forwards to.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_unsigned_transaction(
     node_url: &str,
     view_key_hex: &str,
