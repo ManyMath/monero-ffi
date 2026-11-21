@@ -83,6 +83,21 @@ fn block_id(height: u64, hash_hex: &str) -> Option<(u64, monero_rust::BlockId)> 
         .map(|id| (height, id))
 }
 
+/// Say so when the chain showed a ring for one of the wallet's spends that differs from
+/// the one recorded for it. The core keeps the recorded ring, since a node can make
+/// blocks up; this only keeps the disagreement from passing unnoticed. No key images:
+/// the log is not the place for them.
+fn warn_of_ring_conflicts(core_state: &mut monero_rust::WalletState) {
+    let conflicts = core_state.take_ring_conflicts();
+    if !conflicts.is_empty() {
+        log::warn!(
+            "[Rings] {} ring(s) seen on chain differ from the ones recorded for the same \
+             spends; the recorded rings are kept",
+            conflicts.len()
+        );
+    }
+}
+
 /// The wallet's own spends a batch saw, each with the ring it was spent in, for the ring
 /// database. The key images are every key image the blocks spent; the core keeps the
 /// rings of those that are this wallet's.
@@ -1916,6 +1931,7 @@ impl Notifiable<StoreOutputs> for WalletActor {
         let (spent_key_images, spent_rings): (Vec<String>, Vec<Vec<u64>>) =
             msg.spent_rings.into_iter().unzip();
         core_state.learn_spent_rings(&spent_key_images, &spent_rings);
+        warn_of_ring_conflicts(&mut core_state);
         for (height, hash) in msg.block_hashes {
             core_state.record_block_hash(height, hash);
         }
@@ -3004,6 +3020,7 @@ impl Notifiable<HandleReorg> for WalletActor {
                 let (spent_key_images, spent_rings): (Vec<String>, Vec<Vec<u64>>) =
                     spent_rings_of(&new_blocks).into_iter().unzip();
                 core_state.learn_spent_rings(&spent_key_images, &spent_rings);
+                warn_of_ring_conflicts(&mut core_state);
                 for (h, hash) in &processed.block_hashes {
                     core_state.record_block_hash(*h, *hash);
                 }
@@ -3050,6 +3067,7 @@ impl Notifiable<HandleReorg> for WalletActor {
             Ok(monero_rust::ScanBatchOutcome::Normal(_)) => {
                 // False alarm; hash comparison in spawn_local was wrong.
                 // Continue scanning normally. The core has learned the batch's rings.
+                warn_of_ring_conflicts(&mut core_state);
                 self.persist_rings_soon(&core_state);
                 drop(core_state);
                 let mut self_addr = ctx.address();
