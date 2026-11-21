@@ -124,13 +124,25 @@ impl ErrorResponse {
     /// Classify legacy string errors for the existing numeric signal protocol.
     pub(crate) fn from_string(message: &str) -> Self {
         let lower = message.to_lowercase();
-        if lower.contains("invalid seed")
-            || lower.contains("failed to parse seed")
-            || lower.contains("invalid bip39")
-            || lower.contains("failed to parse derived legacy seed")
-        {
-            return Self::new(ERR_SEED_INVALID, message)
-                .with_hint("Double-check the seed phrase for typos");
+        // The core reports a seed it cannot import as "Invalid seed phrase: <reason>".
+        // The reasons come first: every one of them also matches the general
+        // "invalid seed" rule below, whose hint (look for a typo) is wrong for a seed
+        // that is well formed but cannot be imported as it is.
+        if lower.contains("encrypted polyseed") {
+            return Self::new(ERR_SEED_ENCRYPTED_POLYSEED, message).with_hint(
+                "This Polyseed is protected with a password. Remove the password in the \
+                 wallet that created it, or decrypt the seed with another Polyseed tool, and \
+                 import the 16 words that gives. The seed offset passphrase does not decrypt \
+                 a Polyseed",
+            );
+        }
+        if lower.contains("polyseed is valid in more than one language") {
+            return Self::new(ERR_SEED_AMBIGUOUS_POLYSEED_LANGUAGE, message).with_hint(
+                "These 16 words are a valid Polyseed in more than one language, and each \
+                 reading is a different wallet, so the language cannot be guessed. Restore \
+                 the seed in the wallet that created it, where its language is known, and \
+                 import that wallet's keys instead",
+            );
         }
         if lower.contains("seed phrase is empty") {
             return Self::new(ERR_EMPTY_FIELD, message)
@@ -143,9 +155,21 @@ impl ErrorResponse {
             return Self::new(ERR_SEED_INVALID_CHECKSUM, message)
                 .with_hint("Double-check the seed phrase for typos");
         }
-        if lower.contains("invalid seed length") || lower.contains("invalid word count") {
-            return Self::new(ERR_SEED_INVALID_LENGTH, message)
-                .with_hint("A classic seed is 25 words; a polyseed is 16 words");
+        if lower.contains("invalid seed length")
+            || lower.contains("invalid word count")
+            || lower.contains("invalid number of words")
+        {
+            return Self::new(ERR_SEED_INVALID_LENGTH, message).with_hint(
+                "A classic seed is 25 words, a Polyseed is 16 words and a BIP39 seed is 12",
+            );
+        }
+        if lower.contains("invalid seed")
+            || lower.contains("failed to parse seed")
+            || lower.contains("invalid bip39")
+            || lower.contains("failed to parse derived legacy seed")
+        {
+            return Self::new(ERR_SEED_INVALID, message)
+                .with_hint("Double-check the seed phrase for typos");
         }
         if lower.contains("invalid network") {
             return Self::new(ERR_INVALID_NETWORK, message)
@@ -221,6 +245,8 @@ pub(crate) const ERR_SEED_INVALID_CHECKSUM: u32 = 3001;
 pub(crate) const ERR_SEED_UNKNOWN_LANGUAGE: u32 = 3002;
 pub(crate) const ERR_SEED_INVALID: u32 = 3003;
 pub(crate) const ERR_INVALID_KEY: u32 = 3005;
+pub(crate) const ERR_SEED_ENCRYPTED_POLYSEED: u32 = 3006;
+pub(crate) const ERR_SEED_AMBIGUOUS_POLYSEED_LANGUAGE: u32 = 3007;
 pub(crate) const ERR_INTERNAL: u32 = 9000;
 pub(crate) const ERR_SERIALIZATION: u32 = 9001;
 
@@ -228,11 +254,124 @@ pub(crate) const ERR_SERIALIZATION: u32 = 9001;
 mod tests {
     use super::*;
 
+    // The core's Polyseed test vectors. The encrypted one is the plain one encrypted with
+    // the password "CakeWallet"; the ambiguous one is valid in English and in Spanish.
+    const ENCRYPTED_POLYSEED: &str = "arm dutch crystal reduce elephant mix squeeze garlic slam \
+         brand tent seed rubber fame summer sample";
+    const PLAIN_POLYSEED: &str = "unaware yard donate shallow slot sing oil oxygen loyal bench \
+         near hill surround forum execute lamp";
+    const AMBIGUOUS_POLYSEED: &str =
+        "util ener vita ante ranc eleg indi tale acti circ sist famo fals eter abus admi";
+
     #[test]
     fn preserves_mainnet_http_policy_code() {
         let error = validate_node_url_for_network("http://node.example", Network::Mainnet, false)
             .unwrap_err();
         assert_eq!(error.code, ERR_RPC_MAINNET_HTTP_NOT_ALLOWED);
+    }
+
+    /// The core's own error for an encrypted Polyseed, through the call an import makes.
+    /// The seed is a valid one with the encrypted feature bit set, which is the core's
+    /// own test vector for this case.
+    #[test]
+    fn classifies_an_encrypted_polyseed() {
+        let message = monero_rust::validate_seed(ENCRYPTED_POLYSEED)
+            .expect_err("an encrypted Polyseed is not imported");
+        assert_eq!(
+            message,
+            "Invalid seed phrase: encrypted Polyseed is not supported; decrypt it with a \
+             Polyseed-compatible tool before importing"
+        );
+        let error = ErrorResponse::from_string(&message);
+        assert_eq!(error.code, ERR_SEED_ENCRYPTED_POLYSEED);
+        assert!(!error.transient);
+        let hint = error.hint.expect("a hint");
+        assert!(hint.contains("password"), "{hint}");
+        assert!(!hint.contains("typo"), "{hint}");
+    }
+
+    /// Sixteen word prefixes that are a valid Polyseed in English and in Spanish, each a
+    /// different wallet: the core's test vector, and the error the core gives for it.
+    #[test]
+    fn classifies_an_ambiguous_polyseed_language() {
+        let message = monero_rust::validate_seed(AMBIGUOUS_POLYSEED)
+            .expect_err("a Polyseed that names two wallets is not imported");
+        assert_eq!(
+            message,
+            "Invalid seed phrase: Polyseed is valid in more than one language and each gives \
+             a different wallet"
+        );
+        let error = ErrorResponse::from_string(&message);
+        assert_eq!(error.code, ERR_SEED_AMBIGUOUS_POLYSEED_LANGUAGE);
+        assert!(!error.transient);
+        let hint = error.hint.expect("a hint");
+        assert!(hint.contains("language"), "{hint}");
+        assert!(!hint.contains("typo"), "{hint}");
+    }
+
+    /// The same Polyseed errors wrapped by a caller keep their classification.
+    #[test]
+    fn polyseed_import_errors_keep_their_code_when_wrapped() {
+        let wrapped = "Transaction building failed: Invalid seed phrase: encrypted Polyseed \
+                       is not supported; decrypt it with a Polyseed-compatible tool before \
+                       importing";
+        assert_eq!(
+            ErrorResponse::from_string(wrapped).code,
+            ERR_SEED_ENCRYPTED_POLYSEED
+        );
+    }
+
+    /// A Polyseed is supported: a good one validates, and a mistyped one is reported as
+    /// an invalid seed with the typo hint, not as an unsupported format.
+    #[test]
+    fn a_polyseed_with_a_typo_is_an_invalid_seed() {
+        monero_rust::validate_seed(PLAIN_POLYSEED).expect("a Polyseed is a valid seed");
+        let generated =
+            monero_rust::generate_seed(monero_rust::SeedFormat::Polyseed).expect("a Polyseed");
+        assert_eq!(generated.split_whitespace().count(), 16);
+        monero_rust::validate_seed(&generated).expect("a generated Polyseed is valid");
+
+        let mistyped = PLAIN_POLYSEED.replacen("unaware yard", "yard unaware", 1);
+        assert_ne!(mistyped, PLAIN_POLYSEED);
+        let message = monero_rust::validate_seed(&mistyped)
+            .expect_err("a Polyseed with two words exchanged fails its checksum");
+        let error = ErrorResponse::from_string(&message);
+        assert_eq!(error.code, ERR_SEED_INVALID, "{message}");
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("Double-check the seed phrase for typos")
+        );
+    }
+
+    /// The reasons the core gives for a classic seed, which the general rule used to
+    /// swallow once they arrived as "Invalid seed phrase: <reason>".
+    #[test]
+    fn classifies_the_reason_a_seed_is_invalid() {
+        for (message, code) in [
+            (
+                "Invalid seed phrase: invalid number of words in seed",
+                ERR_SEED_INVALID_LENGTH,
+            ),
+            (
+                "Invalid seed phrase: unknown language",
+                ERR_SEED_UNKNOWN_LANGUAGE,
+            ),
+            (
+                "Invalid seed phrase: invalid checksum",
+                ERR_SEED_INVALID_CHECKSUM,
+            ),
+            ("Invalid seed phrase: invalid seed", ERR_SEED_INVALID),
+        ] {
+            assert_eq!(ErrorResponse::from_string(message).code, code, "{message}");
+        }
+        let seventeen_words = "abandon ".repeat(17);
+        let message =
+            monero_rust::validate_seed(&seventeen_words).expect_err("17 words are no seed");
+        assert_eq!(
+            ErrorResponse::from_string(&message).code,
+            ERR_SEED_INVALID_LENGTH,
+            "{message}"
+        );
     }
 
     /// The texts are the core's. A send that was refused because the rings could not be
