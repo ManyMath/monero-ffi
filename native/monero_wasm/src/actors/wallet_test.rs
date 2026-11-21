@@ -1336,16 +1336,17 @@ async fn changing_the_key_of_a_held_wallet_stores_its_rings_under_the_new_key() 
 
 /// If the write under the new key fails, the change of key is given up: the rings must
 /// not end up sealed under a key Dart did not keep, where the wallet's password would no
-/// longer open them. The next write goes out under the old key again.
+/// longer open them. The old key stays in use, and the next ring goes out under it.
 #[tokio::test]
 async fn a_key_change_whose_write_fails_is_given_up() {
     let (mut wallet, updates) = wallet_with_ring_outbox();
     let test_ctx = Context::new();
-    let output = make_test_output("to_spend", 0, 1_000, 100);
+    let first = make_test_output("first", 0, 1_000, 100);
+    let second = make_test_output("second", 0, 2_000, 101);
     let hydrate = |key: (&str, &str), blob: &str| {
         restore_with_rings(
             BIP39_SEED,
-            vec![output.clone()],
+            vec![first.clone(), second.clone()],
             Some(ring_storage_with("wallet-a", key, Some(blob.to_string()))),
         )
     };
@@ -1353,13 +1354,13 @@ async fn a_key_change_whose_write_fails_is_given_up() {
         .notify(
             restore_with_rings(
                 BIP39_SEED,
-                vec![output.clone()],
+                vec![first.clone(), second.clone()],
                 Some(ring_storage("wallet-a", None)),
             ),
             &test_ctx,
         )
         .await;
-    let under_old_key = spend_and_store(&wallet, &updates, &output, &[7, 1, 3]).await;
+    let under_old_key = spend_and_store(&wallet, &updates, &first, &[7, 1, 3]).await;
 
     wallet
         .notify(hydrate(OTHER_KEY, &under_old_key), &test_ctx)
@@ -1367,46 +1368,51 @@ async fn a_key_change_whose_write_fails_is_given_up() {
     let refused = store_request_after_settling(&updates)
         .await
         .expect("a write under the new key");
+    assert!(
+        ring_store("wallet-a", OTHER_KEY)
+            .open(&refused.encrypted_data)
+            .is_ok()
+    );
     crate::ring_storage::confirm_stored(&refused.request_id, Err("storage is full".to_string()));
     for _ in 0..200 {
         tokio::task::yield_now().await;
     }
 
-    // What a build does first. It stores under the old key, the one Dart still has.
+    // The blob Dart holds is still the one under the old key, and it is current: there
+    // is nothing to store, and the next ring is sealed under the old key.
     let state = wallet.shared_state();
-    let building = {
-        let state = state.clone();
-        tokio::spawn(async move { state.lock().await.store_rings().await })
-    };
-    let update = next_store_request(&updates).await;
-    assert_eq!(
-        stored_rings(&update).ring(&output.key_image),
-        Some(&ring(&[7, 1, 3])),
-        "the rings go back under the old key"
-    );
-    assert!(!building.is_finished(), "a build went on before the write");
-    crate::ring_storage::confirm_stored(&update.request_id, Ok(()));
-    building.await.expect("store task").expect("stored");
+    state
+        .lock()
+        .await
+        .store_rings()
+        .await
+        .expect("nothing to store");
+    assert!(updates.try_recv().is_err());
+    let next = spend_and_store(&wallet, &updates, &second, &[9, 4, 2]).await;
+    let stored = ring_store("wallet-a", KEY)
+        .open(&next)
+        .expect("the next write is under the old key");
+    assert_eq!(stored.ring(&first.key_image), Some(&ring(&[7, 1, 3])));
+    assert_eq!(stored.ring(&second.key_image), Some(&ring(&[9, 4, 2])));
 
     // The refused write may have happened all the same. If Dart hands that blob back
-    // with the old key, it is still recognised as this wallet's own and stored over.
+    // with the old key, it is recognised as this wallet's own and stored over.
     wallet
         .notify(hydrate(KEY, &refused.encrypted_data), &test_ctx)
         .await;
     let again = store_request_after_settling(&updates)
         .await
         .expect("the blob under the abandoned key is stored over");
-    assert_eq!(
-        stored_rings(&again).ring(&output.key_image),
-        Some(&ring(&[7, 1, 3]))
-    );
+    let stored = stored_rings(&again);
+    assert_eq!(stored.ring(&first.key_image), Some(&ring(&[7, 1, 3])));
+    assert_eq!(stored.ring(&second.key_image), Some(&ring(&[9, 4, 2])));
     crate::ring_storage::confirm_stored(&again.request_id, Ok(()));
     for _ in 0..200 {
         tokio::task::yield_now().await;
     }
     assert_eq!(
-        state.lock().await.ring_database().ring(&output.key_image),
-        Some(&ring(&[7, 1, 3]))
+        state.lock().await.ring_database().ring(&second.key_image),
+        Some(&ring(&[9, 4, 2]))
     );
 }
 

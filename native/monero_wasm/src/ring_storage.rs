@@ -35,9 +35,13 @@
 //! The key can change while a wallet is held, after a change of password for one. The
 //! blob Dart then hands back is sealed under the previous key and does not open with the
 //! new one, but if it is a blob this process itself sealed or loaded, its contents are
-//! rings already held. They are stored again under the new key before anything is sent,
-//! and if that write fails the previous key stays in use. A blob that neither opens nor
-//! is known is refused.
+//! rings already held. They are stored again under the new key, which takes over only
+//! once that write is confirmed; if it fails the previous key stays in use. A blob that
+//! neither opens nor is known is refused.
+//!
+//! When a load leaves the rings held ahead of what Dart handed back, the state is told
+//! so with `WalletState::mark_rings_unsaved`, and the core stores them before the next
+//! build or relay like any other change.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
