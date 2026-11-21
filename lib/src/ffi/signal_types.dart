@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'signal_sender.dart';
 
 export 'signal_sender.dart' show setSignalSender;
@@ -91,12 +92,14 @@ class OwnedOutput {
   final (int, int)? subaddressIndex;
   final String? paymentId;
   final String receivedOutputBytes;
+  final int? globalIndex;
   final int blockHeight;
   final bool spent;
   final int? spentHeight;
   final String keyImage;
   final bool isCoinbase;
   final bool frozen;
+  final int? exportHeight;
 
   const OwnedOutput({
     required this.txHash,
@@ -109,12 +112,14 @@ class OwnedOutput {
     this.subaddressIndex,
     this.paymentId,
     required this.receivedOutputBytes,
+    this.globalIndex,
     required this.blockHeight,
     required this.spent,
     this.spentHeight,
     required this.keyImage,
     required this.isCoinbase,
     this.frozen = false,
+    this.exportHeight,
   });
 
   Map<String, dynamic> toJson() => {
@@ -129,12 +134,14 @@ class OwnedOutput {
       'subaddress_index': [subaddressIndex!.$1, subaddressIndex!.$2],
     if (paymentId != null) 'payment_id': paymentId,
     'received_output_bytes': receivedOutputBytes,
+    if (globalIndex != null) 'global_index': globalIndex,
     'block_height': blockHeight,
     'spent': spent,
     if (spentHeight != null) 'spent_height': spentHeight,
     'key_image': keyImage,
     'is_coinbase': isCoinbase,
     'frozen': frozen,
+    if (exportHeight != null) 'export_height': exportHeight,
   };
 
   factory OwnedOutput.fromJson(Map<String, dynamic> json) {
@@ -152,12 +159,14 @@ class OwnedOutput {
           : null,
       paymentId: json['payment_id'] as String?,
       receivedOutputBytes: json['received_output_bytes'] as String,
+      globalIndex: json['global_index'] as int?,
       blockHeight: json['block_height'] as int,
       spent: json['spent'] as bool,
       spentHeight: json['spent_height'] as int?,
       keyImage: json['key_image'] as String,
       isCoinbase: json['is_coinbase'] as bool,
       frozen: json['frozen'] as bool? ?? false,
+      exportHeight: json['export_height'] as int?,
     );
   }
 
@@ -172,12 +181,14 @@ class OwnedOutput {
     (int, int)? subaddressIndex,
     String? paymentId,
     String? receivedOutputBytes,
+    int? globalIndex,
     int? blockHeight,
     bool? spent,
     int? spentHeight,
     String? keyImage,
     bool? isCoinbase,
     bool? frozen,
+    int? exportHeight,
   }) => OwnedOutput(
     txHash: txHash ?? this.txHash,
     outputIndex: outputIndex ?? this.outputIndex,
@@ -189,12 +200,14 @@ class OwnedOutput {
     subaddressIndex: subaddressIndex ?? this.subaddressIndex,
     paymentId: paymentId ?? this.paymentId,
     receivedOutputBytes: receivedOutputBytes ?? this.receivedOutputBytes,
+    globalIndex: globalIndex ?? this.globalIndex,
     blockHeight: blockHeight ?? this.blockHeight,
     spent: spent ?? this.spent,
     spentHeight: spentHeight ?? this.spentHeight,
     keyImage: keyImage ?? this.keyImage,
     isCoinbase: isCoinbase ?? this.isCoinbase,
     frozen: frozen ?? this.frozen,
+    exportHeight: exportHeight ?? this.exportHeight,
   );
 }
 
@@ -246,6 +259,27 @@ class WalletScanResult {
             .map((e) => OwnedOutput.fromJson(e as Map<String, dynamic>))
             .toList(),
       );
+}
+
+class RingStorage {
+  final String walletId;
+  final String keyHex;
+  final String saltHex;
+  final String? ringDatabaseJson;
+
+  const RingStorage({
+    required this.walletId,
+    required this.keyHex,
+    required this.saltHex,
+    this.ringDatabaseJson,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'wallet_id': walletId,
+    'key_hex': keyHex,
+    'salt_hex': saltHex,
+    if (ringDatabaseJson != null) 'ring_database_json': ringDatabaseJson,
+  };
 }
 
 class DoubleSpendConflict {
@@ -311,12 +345,14 @@ class TransactionDestinationPreview {
   final int amount;
   final bool isChange;
   final bool isOurs;
+  final bool isDummy;
 
   const TransactionDestinationPreview({
     required this.address,
     required this.amount,
     required this.isChange,
     required this.isOurs,
+    required this.isDummy,
   });
 
   Map<String, dynamic> toJson() => {
@@ -324,6 +360,7 @@ class TransactionDestinationPreview {
     'amount': amount,
     'is_change': isChange,
     'is_ours': isOurs,
+    'is_dummy': isDummy,
   };
 
   factory TransactionDestinationPreview.fromJson(Map<String, dynamic> json) =>
@@ -332,6 +369,46 @@ class TransactionDestinationPreview {
         amount: json['amount'] as int,
         isChange: json['is_change'] as bool,
         isOurs: json['is_ours'] as bool,
+        isDummy: json['is_dummy'] as bool,
+      );
+}
+
+class TransactionSummaryPreview {
+  final int sourceAccount;
+  final List<TransactionDestinationPreview> destinations;
+  final int inputTotal;
+  final int fee;
+  final int walletDebit;
+
+  const TransactionSummaryPreview({
+    required this.sourceAccount,
+    required this.destinations,
+    required this.inputTotal,
+    required this.fee,
+    required this.walletDebit,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'source_account': sourceAccount,
+    'destinations': destinations.map((e) => e.toJson()).toList(),
+    'input_total': inputTotal,
+    'fee': fee,
+    'wallet_debit': walletDebit,
+  };
+
+  factory TransactionSummaryPreview.fromJson(Map<String, dynamic> json) =>
+      TransactionSummaryPreview(
+        sourceAccount: json['source_account'] as int,
+        destinations: (json['destinations'] as List)
+            .map(
+              (e) => TransactionDestinationPreview.fromJson(
+                e as Map<String, dynamic>,
+              ),
+            )
+            .toList(),
+        inputTotal: json['input_total'] as int,
+        fee: json['fee'] as int,
+        walletDebit: json['wallet_debit'] as int,
       );
 }
 
@@ -696,7 +773,7 @@ void _send(String fnName, Map<String, dynamic> data) {
 }
 
 // ---------------------------------------------------------------------------
-// DartSignal types (Dart -> Rust, 45 total)
+// DartSignal types (Dart -> Rust, 46 total)
 // Each has sendSignalToRust().
 // ---------------------------------------------------------------------------
 
@@ -1166,6 +1243,7 @@ class StartMultiWalletScanRequest {
 }
 
 class RestoreWalletDataRequest {
+  final String requestId;
   final String seed;
   final String network;
   final List<OwnedOutput> outputs;
@@ -1175,7 +1253,9 @@ class RestoreWalletDataRequest {
   final String? pendingStateJson;
   final String passphrase;
   final int bip39AccountIndex;
+  final RingStorage? ringStorage;
   const RestoreWalletDataRequest({
+    required this.requestId,
     required this.seed,
     required this.network,
     required this.outputs,
@@ -1185,9 +1265,11 @@ class RestoreWalletDataRequest {
     this.pendingStateJson,
     this.passphrase = '',
     this.bip39AccountIndex = 0,
+    this.ringStorage,
   });
 
   void sendSignalToRust() => _send('send_restore_wallet_data_request', {
+    'request_id': requestId,
     'seed': seed,
     'network': network,
     'outputs': outputs.map((e) => e.toJson()).toList(),
@@ -1197,6 +1279,7 @@ class RestoreWalletDataRequest {
     if (pendingStateJson != null) 'pending_state_json': pendingStateJson,
     'passphrase': passphrase,
     'bip39_account_index': bip39AccountIndex,
+    if (ringStorage != null) 'ring_storage': ringStorage!.toJson(),
   });
 }
 
@@ -1292,17 +1375,18 @@ class PreviewUnsignedTransactionRequest {
     this.viewSecretKeyHex,
   });
 
-  void sendSignalToRust() =>
-      _send('send_preview_unsigned_transaction_request', {
-        'seed': seed,
-        'unsigned_tx_hex': unsignedTxHex,
-        'network': network,
-        'passphrase': passphrase,
-        'bip39_account_index': bip39AccountIndex,
-        if (spendSecretKeyHex != null)
-          'spend_secret_key_hex': spendSecretKeyHex,
-        if (viewSecretKeyHex != null) 'view_secret_key_hex': viewSecretKeyHex,
-      });
+  void sendSignalToRust() => _send(
+    'send_preview_unsigned_transaction_request',
+    {
+      'seed': seed,
+      'unsigned_tx_hex': unsignedTxHex,
+      'network': network,
+      'passphrase': passphrase,
+      'bip39_account_index': bip39AccountIndex,
+      if (spendSecretKeyHex != null) 'spend_secret_key_hex': spendSecretKeyHex,
+      if (viewSecretKeyHex != null) 'view_secret_key_hex': viewSecretKeyHex,
+    },
+  );
 }
 
 class SignUnsignedTransactionRequest {
@@ -1313,6 +1397,9 @@ class SignUnsignedTransactionRequest {
   final int bip39AccountIndex;
   final String? spendSecretKeyHex;
   final String? viewSecretKeyHex;
+  final String review;
+  final int maxTotalFee;
+  final int maxWalletDebit;
   const SignUnsignedTransactionRequest({
     required this.seed,
     required this.unsignedTxHex,
@@ -1321,6 +1408,9 @@ class SignUnsignedTransactionRequest {
     this.bip39AccountIndex = 0,
     this.spendSecretKeyHex,
     this.viewSecretKeyHex,
+    required this.review,
+    required this.maxTotalFee,
+    required this.maxWalletDebit,
   });
 
   void sendSignalToRust() => _send('send_sign_unsigned_transaction_request', {
@@ -1331,6 +1421,9 @@ class SignUnsignedTransactionRequest {
     'bip39_account_index': bip39AccountIndex,
     if (spendSecretKeyHex != null) 'spend_secret_key_hex': spendSecretKeyHex,
     if (viewSecretKeyHex != null) 'view_secret_key_hex': viewSecretKeyHex,
+    'review': review,
+    'max_total_fee': maxTotalFee,
+    'max_wallet_debit': maxWalletDebit,
   });
 }
 
@@ -1499,8 +1592,25 @@ class ResetUrDecoderRequest {
   void sendSignalToRust() => _send('send_reset_ur_decoder_request', {});
 }
 
+class RingDatabaseStoredRequest {
+  final String requestId;
+  final bool success;
+  final String? error;
+  const RingDatabaseStoredRequest({
+    required this.requestId,
+    required this.success,
+    this.error,
+  });
+
+  void sendSignalToRust() => _send('send_ring_database_stored_request', {
+    'request_id': requestId,
+    'success': success,
+    if (error != null) 'error': error,
+  });
+}
+
 // ---------------------------------------------------------------------------
-// RustSignal types (Rust -> Dart, 41 total)
+// RustSignal types (Rust -> Dart, 43 total)
 // Each has fromJson() and a static stream getter.
 // ---------------------------------------------------------------------------
 
@@ -2460,7 +2570,12 @@ class UnsignedTransactionPreviewedResponse {
   final int? errorCode;
   final String? errorHint;
   final bool? errorTransient;
-  final List<TransactionDestinationPreview> destinations;
+  final List<TransactionSummaryPreview> transactions;
+  final int transactionCount;
+  final int inputTotal;
+  final int fee;
+  final int walletDebit;
+  final String? review;
 
   const UnsignedTransactionPreviewedResponse({
     required this.success,
@@ -2468,7 +2583,12 @@ class UnsignedTransactionPreviewedResponse {
     this.errorCode,
     this.errorHint,
     this.errorTransient,
-    required this.destinations,
+    required this.transactions,
+    required this.transactionCount,
+    required this.inputTotal,
+    required this.fee,
+    required this.walletDebit,
+    this.review,
   });
 
   factory UnsignedTransactionPreviewedResponse.fromJson(
@@ -2479,12 +2599,16 @@ class UnsignedTransactionPreviewedResponse {
     errorCode: json['error_code'] as int?,
     errorHint: json['error_hint'] as String?,
     errorTransient: json['error_transient'] as bool?,
-    destinations: (json['destinations'] as List)
+    transactions: (json['transactions'] as List)
         .map(
-          (e) =>
-              TransactionDestinationPreview.fromJson(e as Map<String, dynamic>),
+          (e) => TransactionSummaryPreview.fromJson(e as Map<String, dynamic>),
         )
         .toList(),
+    transactionCount: json['transaction_count'] as int,
+    inputTotal: json['input_total'] as int,
+    fee: json['fee'] as int,
+    walletDebit: json['wallet_debit'] as int,
+    review: json['review'] as String?,
   );
 
   static Stream<UnsignedTransactionPreviewedResponse> get stream => signalSender
@@ -2633,33 +2757,33 @@ class UnsignedTxSetInspectedResponse {
     required this.constructions,
   });
 
-  factory UnsignedTxSetInspectedResponse.fromJson(
-    Map<String, dynamic> json,
-  ) => UnsignedTxSetInspectedResponse(
-    success: json['success'] as bool,
-    error: json['error'] as String?,
-    errorCode: json['error_code'] as int?,
-    errorHint: json['error_hint'] as String?,
-    errorTransient: json['error_transient'] as bool?,
-    archiveVersion: json['archive_version'] as int,
-    transactionCount: json['transaction_count'] as int,
-    newTransferFirst: json['new_transfer_first'] as int,
-    newTransferSecond: json['new_transfer_second'] as int,
-    newTransferCount: json['new_transfer_count'] as int,
-    newTransfers: (json['new_transfers'] as List)
-        .map(
-          (e) =>
-              UnsignedTxSetTransferSummary.fromJson(e as Map<String, dynamic>),
-        )
-        .toList(),
-    constructions: (json['constructions'] as List)
-        .map(
-          (e) => UnsignedTxSetConstructionSummary.fromJson(
-            e as Map<String, dynamic>,
-          ),
-        )
-        .toList(),
-  );
+  factory UnsignedTxSetInspectedResponse.fromJson(Map<String, dynamic> json) =>
+      UnsignedTxSetInspectedResponse(
+        success: json['success'] as bool,
+        error: json['error'] as String?,
+        errorCode: json['error_code'] as int?,
+        errorHint: json['error_hint'] as String?,
+        errorTransient: json['error_transient'] as bool?,
+        archiveVersion: json['archive_version'] as int,
+        transactionCount: json['transaction_count'] as int,
+        newTransferFirst: json['new_transfer_first'] as int,
+        newTransferSecond: json['new_transfer_second'] as int,
+        newTransferCount: json['new_transfer_count'] as int,
+        newTransfers: (json['new_transfers'] as List)
+            .map(
+              (e) => UnsignedTxSetTransferSummary.fromJson(
+                e as Map<String, dynamic>,
+              ),
+            )
+            .toList(),
+        constructions: (json['constructions'] as List)
+            .map(
+              (e) => UnsignedTxSetConstructionSummary.fromJson(
+                e as Map<String, dynamic>,
+              ),
+            )
+            .toList(),
+      );
 
   static Stream<UnsignedTxSetInspectedResponse> get stream => signalSender
       .onRawSignal('UnsignedTxSetInspectedResponse')
@@ -2916,4 +3040,62 @@ class UrDecodeCompleteResponse {
   static Stream<UrDecodeCompleteResponse> get stream => signalSender
       .onRawSignal('UrDecodeCompleteResponse')
       .map(UrDecodeCompleteResponse.fromJson);
+}
+
+class WalletDataRestoredResponse {
+  final String requestId;
+  final bool success;
+  final String? error;
+  final int? errorCode;
+  final String? errorHint;
+  final bool? errorTransient;
+
+  const WalletDataRestoredResponse({
+    required this.requestId,
+    required this.success,
+    this.error,
+    this.errorCode,
+    this.errorHint,
+    this.errorTransient,
+  });
+
+  factory WalletDataRestoredResponse.fromJson(Map<String, dynamic> json) =>
+      WalletDataRestoredResponse(
+        requestId: json['request_id'] as String,
+        success: json['success'] as bool,
+        error: json['error'] as String?,
+        errorCode: json['error_code'] as int?,
+        errorHint: json['error_hint'] as String?,
+        errorTransient: json['error_transient'] as bool?,
+      );
+
+  static Stream<WalletDataRestoredResponse> get stream => signalSender
+      .onRawSignal('WalletDataRestoredResponse')
+      .map(WalletDataRestoredResponse.fromJson);
+}
+
+class StoreRingDatabaseUpdate {
+  final String requestId;
+  final String walletId;
+  final String encryptedData;
+  final String ringDatabaseJson;
+
+  const StoreRingDatabaseUpdate({
+    required this.requestId,
+    required this.walletId,
+    required this.encryptedData,
+    required this.ringDatabaseJson,
+  });
+
+  factory StoreRingDatabaseUpdate.fromJson(Map<String, dynamic> json) =>
+      StoreRingDatabaseUpdate(
+        requestId: json['request_id'] as String,
+        walletId: json['wallet_id'] as String,
+        encryptedData: json['encrypted_data'] as String,
+        ringDatabaseJson: json['ring_database_json'] as String,
+      );
+
+  static Stream<StoreRingDatabaseUpdate> get stream => signalSender
+      .onRawSignal('StoreRingDatabaseUpdate')
+      .map(StoreRingDatabaseUpdate.fromJson);
 }

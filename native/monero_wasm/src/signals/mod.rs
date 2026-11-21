@@ -256,7 +256,9 @@ pub struct ScanBlockRequest {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct OwnedOutput {
     pub tx_hash: String,
-    pub output_index: u8,
+    /// Position of the output in its transaction. A coinbase transaction can have more
+    /// than 255 outputs.
+    pub output_index: u64,
     pub amount: u64,
     pub amount_xmr: String,
     pub key: String,
@@ -265,6 +267,12 @@ pub struct OwnedOutput {
     pub subaddress_index: Option<(u32, u32)>,
     pub payment_id: Option<String>,
     pub received_output_bytes: String,
+    /// The output's global index, learned when the block holding it is scanned. An output
+    /// without one (a pool output, or change recorded when its transaction was built)
+    /// cannot be spent until a scan fills it in, so it has to be stored with the output
+    /// and handed back in `RestoreWalletDataRequest`.
+    #[serde(default)]
+    pub global_index: Option<u64>,
     pub block_height: u64,
     pub spent: bool,
     #[serde(default)]
@@ -273,6 +281,10 @@ pub struct OwnedOutput {
     pub is_coinbase: bool,
     #[serde(default)]
     pub frozen: bool,
+    /// Set on a record that replaced a smaller output with the same one-time key: the
+    /// height of the first one, which keeps the output's place in key image exports.
+    #[serde(default)]
+    pub export_height: Option<u64>,
 }
 
 impl From<monero_rust::WalletOutput> for OwnedOutput {
@@ -288,12 +300,14 @@ impl From<monero_rust::WalletOutput> for OwnedOutput {
             subaddress_index: o.subaddress_index,
             payment_id: o.payment_id,
             received_output_bytes: o.received_output_bytes,
+            global_index: o.global_index,
             block_height: o.block_height,
             spent: o.spent,
             spent_height: o.spent_height,
             key_image: o.key_image,
             is_coinbase: o.is_coinbase,
             frozen: o.frozen,
+            export_height: o.export_height,
         }
     }
 }
@@ -311,12 +325,14 @@ impl From<&monero_rust::WalletOutput> for OwnedOutput {
             subaddress_index: o.subaddress_index,
             payment_id: o.payment_id.clone(),
             received_output_bytes: o.received_output_bytes.clone(),
+            global_index: o.global_index,
             block_height: o.block_height,
             spent: o.spent,
             spent_height: o.spent_height,
             key_image: o.key_image.clone(),
             is_coinbase: o.is_coinbase,
             frozen: o.frozen,
+            export_height: o.export_height,
         }
     }
 }
@@ -333,12 +349,17 @@ impl From<OwnedOutput> for monero_rust::WalletOutput {
             subaddress_index: o.subaddress_index,
             payment_id: o.payment_id,
             received_output_bytes: o.received_output_bytes,
+            global_index: o.global_index,
+            // The output's ring is a copy of the wallet's ring database entry, which is
+            // stored on its own and attached again when the database is restored.
+            ring: None,
             block_height: o.block_height,
             spent: o.spent,
             spent_height: o.spent_height,
             key_image: o.key_image,
             is_coinbase: o.is_coinbase,
             frozen: o.frozen,
+            export_height: o.export_height,
         }
     }
 }
@@ -605,8 +626,44 @@ pub struct StartMultiWalletScanRequest {
     pub wallets: Vec<WalletConfig>,
 }
 
+/// Where a wallet's ring database is stored, and what is stored there now.
+///
+/// The ring chosen for each spend has to outlive the session: an output spent again
+/// with a different ring gives the real input away. The wallet actor will not build or
+/// relay a transaction unless a changed ring database has been stored, and it stores it
+/// through `StoreRingDatabaseUpdate`, encrypted with the key given here.
+#[derive(Deserialize, Clone)]
+pub struct RingStorage {
+    /// Which stored wallet the rings belong to. Echoed in every `StoreRingDatabaseUpdate`
+    /// so the write lands under this wallet whatever is on screen by then.
+    pub wallet_id: String,
+    /// The derived key and salt this wallet's data is encrypted with, as
+    /// `EncryptionKeyDerivedResponse` returned them.
+    pub key_hex: String,
+    pub salt_hex: String,
+    /// The ring database stored for this wallet, decrypted: the newest
+    /// `StoreRingDatabaseUpdate.ring_database_json` for it, or what
+    /// `LoadWalletDataRequest` returns for the stored blob. Absent only if nothing has
+    /// ever been stored for this wallet.
+    #[serde(default)]
+    pub ring_database_json: Option<String>,
+}
+
+/// The key and the rings stay out of logs.
+impl std::fmt::Debug for RingStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingStorage")
+            .field("wallet_id", &self.wallet_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Load a wallet into the wallet actor. Answered with `WalletDataRestoredResponse`.
 #[derive(Deserialize)]
 pub struct RestoreWalletDataRequest {
+    /// Correlates this load with its `WalletDataRestoredResponse` even when an earlier
+    /// load finishes after the caller has timed out.
+    pub request_id: String,
     pub seed: String,
     pub network: String,
     pub outputs: Vec<OwnedOutput>,
@@ -620,6 +677,10 @@ pub struct RestoreWalletDataRequest {
     pub passphrase: String,
     #[serde(default)]
     pub bip39_account_index: u32,
+    /// Required before anything is sent from this wallet. Without it the actor has
+    /// nowhere to store rings and refuses to build or relay.
+    #[serde(default)]
+    pub ring_storage: Option<RingStorage>,
 }
 
 #[derive(Deserialize)]
@@ -748,6 +809,14 @@ pub struct PreviewUnsignedTransactionRequest {
     pub view_secret_key_hex: Option<String>,
 }
 
+/// Sign an unsigned transaction the user has reviewed and approved.
+///
+/// Signing is gated on that review. `review` is the record
+/// `UnsignedTransactionPreviewedResponse` returned for the screen the user confirmed, and
+/// the signer refuses unless previewing these exact bytes for this wallet and network
+/// gives the same record again - so what is signed is what was shown, not whatever the
+/// online wallet supplies afterwards. The two limits are checked against the reviewed
+/// totals, here and again at signing.
 #[derive(Deserialize)]
 pub struct SignUnsignedTransactionRequest {
     pub seed: String,
@@ -761,6 +830,15 @@ pub struct SignUnsignedTransactionRequest {
     pub spend_secret_key_hex: Option<String>,
     #[serde(default)]
     pub view_secret_key_hex: Option<String>,
+    /// `UnsignedTransactionPreviewedResponse.review`, unchanged, from the preview the
+    /// user approved.
+    pub review: String,
+    /// The most the user agreed to pay in fees across the whole container, in piconero.
+    /// It is the user's limit: take it from what they confirmed or from a wallet policy,
+    /// never from a fee the unsigned transaction claims.
+    pub max_total_fee: u64,
+    /// The most the user agreed to have leave the wallet, fees included, in piconero.
+    pub max_wallet_debit: u64,
 }
 
 #[derive(Deserialize)]
@@ -840,8 +918,29 @@ pub struct TransactionDestinationPreview {
     /// This wallet can spend from `address`. Change that is not ours is the redirection
     /// attack the signer rejects - the screen must show it, not hide it.
     pub is_ours: bool,
+    /// The dummy output of a one-payment transaction without change. It pays nobody: its
+    /// `address` is empty and its amount is zero.
+    pub is_dummy: bool,
 }
 
+/// One transaction of an unsigned container, for the confirmation screen. A wallet2
+/// unsigned txset can hold several; each is signed and relayed as its own transaction.
+/// Amounts are piconero.
+#[derive(Serialize, Deserialize)]
+pub struct TransactionSummaryPreview {
+    /// The account every input was selected from; change returns to its address.
+    pub source_account: u32,
+    pub destinations: Vec<TransactionDestinationPreview>,
+    /// Total of the inputs, each verified to belong to this wallet.
+    pub input_total: u64,
+    pub fee: u64,
+    /// Input total minus every output this wallet can recover, so the fee and whatever
+    /// is paid to others.
+    pub wallet_debit: u64,
+}
+
+/// The review of an unsigned transaction: every transaction in the container with its
+/// destinations, and the totals. The confirmation screen shows all of it.
 #[derive(Serialize)]
 pub struct UnsignedTransactionPreviewedResponse {
     pub success: bool,
@@ -849,7 +948,16 @@ pub struct UnsignedTransactionPreviewedResponse {
     pub error_code: Option<u32>,
     pub error_hint: Option<String>,
     pub error_transient: Option<bool>,
-    pub destinations: Vec<TransactionDestinationPreview>,
+    pub transactions: Vec<TransactionSummaryPreview>,
+    pub transaction_count: u64,
+    /// Totals across `transactions`, in piconero.
+    pub input_total: u64,
+    pub fee: u64,
+    pub wallet_debit: u64,
+    /// The record of this review, bound to the unsigned bytes, the wallet and the
+    /// network. Opaque: hand it back unchanged as `SignUnsignedTransactionRequest.review`
+    /// once the user has approved what this response shows. Absent on failure.
+    pub review: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1122,6 +1230,51 @@ pub struct UrDecodeCompleteResponse {
     pub ur_type: String,
 }
 
+// --- Wallet hydration and ring storage ---
+//
+// Declared last so the numeric ids of the signals above do not move.
+
+/// The answer to `RestoreWalletDataRequest`. A failure means the stored ring database
+/// could not be loaded; the wallet is still loaded for scanning and balances, but the
+/// actor will not build or relay a transaction from it.
+#[derive(Serialize)]
+pub struct WalletDataRestoredResponse {
+    pub request_id: String,
+    pub success: bool,
+    pub error: Option<String>,
+    pub error_code: Option<u32>,
+    pub error_hint: Option<String>,
+    pub error_transient: Option<bool>,
+}
+
+/// Rust asks Dart to store a wallet's ring database, and waits for
+/// `RingDatabaseStoredRequest` with the same `request_id` before it goes on. A build or
+/// a relay is waiting on that answer, so answer every one, and do it without waiting on
+/// anything else the wallet actor has to answer first.
+#[derive(Serialize)]
+pub struct StoreRingDatabaseUpdate {
+    pub request_id: String,
+    /// `RingStorage.wallet_id` of the wallet these rings belong to.
+    pub wallet_id: String,
+    /// The ring database encrypted with that wallet's key, base64, in the format
+    /// `WalletDataSavedResponse.encrypted_data` has. This is what to write, replacing
+    /// whatever is stored for the wallet, atomically.
+    pub encrypted_data: String,
+    /// The same database, not encrypted. Never store this; keep it in memory as the
+    /// `RingStorage.ring_database_json` of the next `RestoreWalletDataRequest`.
+    pub ring_database_json: String,
+}
+
+/// Dart's answer to `StoreRingDatabaseUpdate`: `success` only once `encrypted_data` is
+/// durably stored.
+#[derive(Deserialize)]
+pub struct RingDatabaseStoredRequest {
+    pub request_id: String,
+    pub success: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,6 +1313,8 @@ mod tests {
             key_image: "ki_hex".into(),
             is_coinbase: false,
             frozen: false,
+            global_index: None,
+            export_height: None,
         };
 
         let json_str = serde_json::to_string(&output).expect("serialize");
@@ -1175,6 +1330,66 @@ mod tests {
         assert_eq!(restored.spent_height, None);
         assert!(!restored.is_coinbase);
         assert!(!restored.frozen);
+    }
+
+    /// The global index is what a spend needs and only a scan can supply, so it has to
+    /// survive the trip to Dart's storage and back. The ring does not make that trip: it
+    /// is a copy of the ring database entry, which is stored on its own.
+    #[test]
+    fn owned_output_carries_the_global_index_and_not_the_ring() {
+        let core = monero_rust::WalletOutput {
+            tx_hash: "indexed".into(),
+            output_index: 300,
+            amount: 5,
+            key: "k".into(),
+            key_offset: "o".into(),
+            commitment_mask: "m".into(),
+            subaddress_index: None,
+            payment_id: None,
+            received_output_bytes: "b".into(),
+            global_index: Some(123_456_789),
+            ring: Some(monero_rust::native::DecoySelection {
+                real_index: 1,
+                offsets: vec![5, 2, 9],
+                ring: Vec::new(),
+            }),
+            block_height: 999,
+            spent: false,
+            spent_height: None,
+            key_image: "ki".into(),
+            is_coinbase: true,
+            frozen: false,
+            export_height: Some(990),
+        };
+
+        let signal = OwnedOutput::from(&core);
+        let json = round_trip(&signal);
+        assert_eq!(json["output_index"], 300);
+        assert_eq!(json["global_index"], 123_456_789);
+        assert_eq!(json["export_height"], 990);
+        assert!(json.get("ring").is_none());
+
+        let restored: OwnedOutput = serde_json::from_value(json).expect("deserialize");
+        let back = monero_rust::WalletOutput::from(restored);
+        assert_eq!(back.output_index, 300);
+        assert_eq!(back.global_index, Some(123_456_789));
+        assert_eq!(back.export_height, Some(990));
+        assert_eq!(back.ring, None);
+    }
+
+    /// Outputs stored before the global index existed have no such key. They load, and
+    /// the core refuses to spend them until a scan supplies the index.
+    #[test]
+    fn owned_output_without_a_global_index_reads_as_none() {
+        let json = r#"{
+            "tx_hash": "old", "output_index": 0, "amount": 1, "amount_xmr": "0.000000000001",
+            "key": "k", "key_offset": "o", "commitment_mask": "m",
+            "subaddress_index": null, "payment_id": null, "received_output_bytes": "b",
+            "block_height": 10, "spent": false, "key_image": "ki", "is_coinbase": false
+        }"#;
+        let output: OwnedOutput = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(output.global_index, None);
+        assert_eq!(output.export_height, None);
     }
 
     #[test]
@@ -1196,6 +1411,8 @@ mod tests {
             key_image: "ki".into(),
             is_coinbase: true,
             frozen: true,
+            global_index: None,
+            export_height: None,
         };
 
         let json_str = serde_json::to_string(&output).expect("serialize");
@@ -1271,6 +1488,8 @@ mod tests {
             key_image: "ki".into(),
             is_coinbase: false,
             frozen: false,
+            global_index: None,
+            export_height: None,
         };
 
         let response = BlockScanResponse {
@@ -1416,6 +1635,8 @@ mod tests {
             key_image: "ki".into(),
             is_coinbase: false,
             frozen: false,
+            global_index: None,
+            export_height: None,
         };
 
         let response = MultiWalletScanResponse {
@@ -2011,8 +2232,114 @@ mod tests {
     }
 
     #[test]
+    fn restore_wallet_data_request_carries_ring_storage() {
+        let json = r#"{
+            "request_id": "load-rings",
+            "seed": "test seed",
+            "network": "stagenet",
+            "outputs": [],
+            "daemon_height": 2000,
+            "current_height": 1500,
+            "ring_storage": {
+                "wallet_id": "wallet-a",
+                "key_hex": "aa",
+                "salt_hex": "bb",
+                "ring_database_json": "{\"rings\":{}}"
+            }
+        }"#;
+        let req: RestoreWalletDataRequest = serde_json::from_str(json).expect("deserialize");
+        let storage = req.ring_storage.expect("ring storage");
+        assert_eq!(storage.wallet_id, "wallet-a");
+        assert_eq!(storage.key_hex, "aa");
+        assert_eq!(storage.salt_hex, "bb");
+        assert_eq!(
+            storage.ring_database_json.as_deref(),
+            Some("{\"rings\":{}}")
+        );
+
+        // The key and the rings are not for logs.
+        let debug = format!("{storage:?}");
+        assert!(debug.contains("wallet-a"));
+        assert!(!debug.contains("aa\""), "{debug}");
+        assert!(!debug.contains("rings"), "{debug}");
+    }
+
+    /// A wallet that has never stored rings has no database to hand over, and a request
+    /// without ring storage at all still loads the wallet.
+    #[test]
+    fn restore_wallet_data_request_ring_storage_is_optional() {
+        let json = r#"{
+            "request_id": "load-new",
+            "seed": "test seed", "network": "stagenet", "outputs": [],
+            "daemon_height": 1, "current_height": 1,
+            "ring_storage": { "wallet_id": "new", "key_hex": "aa", "salt_hex": "bb" }
+        }"#;
+        let req: RestoreWalletDataRequest = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(
+            req.ring_storage.expect("ring storage").ring_database_json,
+            None
+        );
+
+        let json = r#"{
+            "request_id": "load-none",
+            "seed": "test seed", "network": "stagenet", "outputs": [],
+            "daemon_height": 1, "current_height": 1
+        }"#;
+        let req: RestoreWalletDataRequest = serde_json::from_str(json).expect("deserialize");
+        assert!(req.ring_storage.is_none());
+    }
+
+    #[test]
+    fn store_ring_database_update_serialize() {
+        let json = round_trip(&StoreRingDatabaseUpdate {
+            request_id: "rings-00-1".into(),
+            wallet_id: "wallet-a".into(),
+            encrypted_data: "Y2lwaGVydGV4dA==".into(),
+            ring_database_json: "{}".into(),
+        });
+        assert_eq!(json["request_id"], "rings-00-1");
+        assert_eq!(json["wallet_id"], "wallet-a");
+        assert_eq!(json["encrypted_data"], "Y2lwaGVydGV4dA==");
+        assert_eq!(json["ring_database_json"], "{}");
+    }
+
+    #[test]
+    fn ring_database_stored_request_deserialize() {
+        let stored: RingDatabaseStoredRequest =
+            serde_json::from_str(r#"{"request_id":"rings-00-1","success":true}"#)
+                .expect("deserialize");
+        assert_eq!(stored.request_id, "rings-00-1");
+        assert!(stored.success);
+        assert_eq!(stored.error, None);
+
+        let refused: RingDatabaseStoredRequest = serde_json::from_str(
+            r#"{"request_id":"rings-00-2","success":false,"error":"quota exceeded"}"#,
+        )
+        .expect("deserialize");
+        assert!(!refused.success);
+        assert_eq!(refused.error.as_deref(), Some("quota exceeded"));
+    }
+
+    #[test]
+    fn wallet_data_restored_response_serialize() {
+        let json = round_trip(&WalletDataRestoredResponse {
+            request_id: "load-7".into(),
+            success: false,
+            error: Some("Ring database not restored: bad".into()),
+            error_code: Some(1105),
+            error_hint: None,
+            error_transient: Some(false),
+        });
+        assert_eq!(json["request_id"], "load-7");
+        assert_eq!(json["success"], false);
+        assert_eq!(json["error_code"], 1105);
+        assert!(json["error_hint"].is_null());
+    }
+
+    #[test]
     fn restore_wallet_data_request_deserialize() {
         let json = r#"{
+            "request_id": "load-7",
             "seed": "test seed",
             "network": "stagenet",
             "outputs": [{
@@ -2039,6 +2366,7 @@ mod tests {
         }"#;
 
         let req: RestoreWalletDataRequest = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(req.request_id, "load-7");
 
         assert_eq!(req.outputs.len(), 1);
         assert_eq!(req.outputs[0].subaddress_index, Some((1, 3)));
@@ -2068,6 +2396,8 @@ mod tests {
             key_image: String::new(),
             is_coinbase: false,
             frozen: false,
+            global_index: None,
+            export_height: None,
         };
 
         let json_str = serde_json::to_string(&output).expect("serialize");
@@ -2082,7 +2412,7 @@ mod tests {
     fn owned_output_large_u64_amount() {
         let output = OwnedOutput {
             tx_hash: "large".into(),
-            output_index: 255, // u8 max
+            output_index: 255,
             amount: u64::MAX,
             amount_xmr: "18446744073.709551615".into(),
             key: "k".into(),
@@ -2097,6 +2427,8 @@ mod tests {
             key_image: "ki".into(),
             is_coinbase: false,
             frozen: false,
+            global_index: None,
+            export_height: None,
         };
 
         let json_str = serde_json::to_string(&output).expect("serialize");

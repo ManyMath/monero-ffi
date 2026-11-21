@@ -1482,7 +1482,7 @@ dependencies = [
 [[package]]
 name = "monero-payment-proofs"
 version = "0.1.0"
-source = "git+https://github.com/sneurlax/monero-wallet-util?rev=c5a16839c3fb8db934d745c100c213d8ea4cb669#c5a16839c3fb8db934d745c100c213d8ea4cb669"
+source = "git+https://github.com/ManyMath/monero-wallet-util?rev=c5a16839c3fb8db934d745c100c213d8ea4cb669#c5a16839c3fb8db934d745c100c213d8ea4cb669"
 dependencies = [
  "curve25519-dalek",
  "monero-base58",

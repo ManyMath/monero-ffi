@@ -37,7 +37,22 @@ fn tx_error_response(msg: String) -> TransactionCreatedResponse {
 
 pub struct TxBuilderActor {
     wallet_actor: Option<Address<super::wallet::WalletActor>>,
+    /// The wallet actor's core state. Builds and relays run on it directly: the core
+    /// records each input's ring in it and stores the ring database through its
+    /// persister before anything is sent to a daemon.
+    wallet_state: Option<super::wallet::SharedWalletState>,
     _owned_tasks: JoinSet<()>,
+}
+
+/// The outputs to choose inputs from and the key images already committed to pending
+/// transactions, read from the state a build has locked.
+fn wallet_snapshot(state: &monero_rust::WalletState) -> WalletData {
+    WalletData {
+        seed: None,
+        network: None,
+        outputs: state.outputs().to_vec(),
+        pending_key_images: state.pending_key_images(),
+    }
 }
 
 impl Actor for TxBuilderActor {}
@@ -60,12 +75,18 @@ impl TxBuilderActor {
 
         TxBuilderActor {
             wallet_actor: None,
+            wallet_state: None,
             _owned_tasks,
         }
     }
 
-    pub fn set_wallet_actor(&mut self, addr: Address<super::wallet::WalletActor>) {
+    pub fn set_wallet_actor(
+        &mut self,
+        addr: Address<super::wallet::WalletActor>,
+        state: super::wallet::SharedWalletState,
+    ) {
         self.wallet_actor = Some(addr);
+        self.wallet_state = Some(state);
     }
 
     async fn listen_to_tx_requests(mut self_addr: Address<Self>) {
@@ -293,6 +314,9 @@ impl TxBuilderActor {
                     network: request.network,
                     spend_secret_key_hex: request.spend_secret_key_hex,
                     view_secret_key_hex: request.view_secret_key_hex,
+                    review: request.review,
+                    max_total_fee: request.max_total_fee,
+                    max_wallet_debit: request.max_wallet_debit,
                 })
                 .await;
         }
@@ -323,15 +347,7 @@ impl TxBuilderActor {
                 ) {
                     Ok(s) => s,
                     Err(e) => {
-                        UnsignedTransactionPreviewedResponse {
-                            success: false,
-                            error: Some(e),
-                            error_code: None,
-                            error_hint: None,
-                            error_transient: None,
-                            destinations: vec![],
-                        }
-                        .send_signal_to_dart();
+                        preview_error_response(e).send_signal_to_dart();
                         continue;
                     }
                 }
@@ -466,14 +482,13 @@ impl TxBuilderActor {
 #[async_trait]
 impl Notifiable<BuildTransaction> for TxBuilderActor {
     async fn notify(&mut self, msg: BuildTransaction, _ctx: &Context<Self>) {
-        if let Some(wallet_addr) = &mut self.wallet_actor {
-            // Get wallet data and height
-            let wallet_data_result = wallet_addr.send(GetWalletData).await;
-            let wallet_height_result = wallet_addr.send(GetWalletHeight).await;
-
-            match (wallet_data_result, wallet_height_result) {
-                (Ok(wallet_data), Ok(wallet_height)) => {
-                    let stored_daemon_height = wallet_height.daemon_height;
+        let Some(wallet_state) = self.wallet_state.clone() else {
+            tx_error_response("Wallet actor not initialized".to_string()).send_signal_to_dart();
+            return;
+        };
+        {
+            {
+                {
                     let node_url = msg.node_url;
                     let seed = msg.seed;
                     let passphrase = msg.passphrase;
@@ -484,9 +499,16 @@ impl Notifiable<BuildTransaction> for TxBuilderActor {
 
                     spawn_local(async move {
                         // Query fresh daemon height to avoid stale core_state
-                        let daemon_height = match crate::core_rpc::get_daemon_height(&node_url)
-                            .await
-                        {
+                        let fresh_daemon_height =
+                            crate::core_rpc::get_daemon_height(&node_url).await;
+
+                        // The wallet state is this build's from here until it has
+                        // answered: inputs are chosen from the outputs it holds now, and
+                        // the core records and stores their rings in it.
+                        let mut state = wallet_state.lock().await;
+                        let wallet_data = wallet_snapshot(&state);
+                        let stored_daemon_height = state.daemon_height;
+                        let daemon_height = match fresh_daemon_height {
                             Ok(h) => {
                                 log::info!(
                                     "[BuildTx] Fresh daemon height: {}, stored: {}",
@@ -556,6 +578,7 @@ impl Notifiable<BuildTransaction> for TxBuilderActor {
                                 prepared.stored_outputs,
                                 &recipients[0].0,
                                 &passphrase,
+                                &mut state,
                             )
                             .await
                             {
@@ -674,6 +697,7 @@ impl Notifiable<BuildTransaction> for TxBuilderActor {
                             prepared.stored_outputs.clone(),
                             &final_recipients,
                             &passphrase,
+                            &mut state,
                         )
                         .await
                         {
@@ -724,6 +748,7 @@ impl Notifiable<BuildTransaction> for TxBuilderActor {
                                     prepared.stored_outputs,
                                     &final_recipients[0].0,
                                     &passphrase,
+                                    &mut state,
                                 )
                                 .await
                                 {
@@ -779,13 +804,7 @@ impl Notifiable<BuildTransaction> for TxBuilderActor {
                         }
                     });
                 }
-                (Err(e), _) | (_, Err(e)) => {
-                    tx_error_response(format!("Failed to get wallet data or height: {:?}", e))
-                        .send_signal_to_dart();
-                }
             }
-        } else {
-            tx_error_response("Wallet actor not initialized".to_string()).send_signal_to_dart();
         }
     }
 }
@@ -793,14 +812,13 @@ impl Notifiable<BuildTransaction> for TxBuilderActor {
 #[async_trait]
 impl Notifiable<SweepAll> for TxBuilderActor {
     async fn notify(&mut self, msg: SweepAll, _ctx: &Context<Self>) {
-        if let Some(wallet_addr) = &mut self.wallet_actor {
-            // Get wallet data and height
-            let wallet_data_result = wallet_addr.send(GetWalletData).await;
-            let wallet_height_result = wallet_addr.send(GetWalletHeight).await;
-
-            match (wallet_data_result, wallet_height_result) {
-                (Ok(wallet_data), Ok(wallet_height)) => {
-                    let stored_daemon_height = wallet_height.daemon_height;
+        let Some(wallet_state) = self.wallet_state.clone() else {
+            tx_error_response("Wallet actor not initialized".to_string()).send_signal_to_dart();
+            return;
+        };
+        {
+            {
+                {
                     let node_url = msg.node_url;
                     let seed = msg.seed;
                     let passphrase = msg.passphrase;
@@ -810,11 +828,17 @@ impl Notifiable<SweepAll> for TxBuilderActor {
 
                     spawn_local(async move {
                         // Query fresh daemon height to avoid stale core_state
-                        let daemon_height =
-                            match crate::core_rpc::get_daemon_height(&node_url).await {
-                                Ok(h) => h.max(stored_daemon_height),
-                                Err(_) => stored_daemon_height,
-                            };
+                        let fresh_daemon_height =
+                            crate::core_rpc::get_daemon_height(&node_url).await;
+
+                        // As for a send: the state is this build's until it has answered.
+                        let mut state = wallet_state.lock().await;
+                        let wallet_data = wallet_snapshot(&state);
+                        let stored_daemon_height = state.daemon_height;
+                        let daemon_height = match fresh_daemon_height {
+                            Ok(h) => h.max(stored_daemon_height),
+                            Err(_) => stored_daemon_height,
+                        };
 
                         let excluded = if wallet_data.pending_key_images.is_empty() {
                             None
@@ -843,6 +867,7 @@ impl Notifiable<SweepAll> for TxBuilderActor {
                             prepared.stored_outputs,
                             &destination,
                             &passphrase,
+                            &mut state,
                         )
                         .await
                         {
@@ -886,13 +911,7 @@ impl Notifiable<SweepAll> for TxBuilderActor {
                         }
                     });
                 }
-                (Err(e), _) | (_, Err(e)) => {
-                    tx_error_response(format!("Failed to get wallet data: {:?}", e))
-                        .send_signal_to_dart();
-                }
             }
-        } else {
-            tx_error_response("Wallet actor not initialized".to_string()).send_signal_to_dart();
         }
     }
 }
@@ -901,6 +920,7 @@ impl Notifiable<SweepAll> for TxBuilderActor {
 impl Notifiable<BroadcastTransaction> for TxBuilderActor {
     async fn notify(&mut self, msg: BroadcastTransaction, _ctx: &Context<Self>) {
         let wallet_actor = self.wallet_actor.clone();
+        let wallet_state = self.wallet_state.clone();
         let tx_id = msg.tx_id.clone();
         let spent_key_images = msg.spent_key_images.clone();
         let spent_output_hashes = msg.spent_output_hashes.clone();
@@ -910,9 +930,23 @@ impl Notifiable<BroadcastTransaction> for TxBuilderActor {
 
         // Spawn in local task to avoid Send requirements
         spawn_local(async move {
-            match crate::core_rpc::broadcast_transaction(&msg.node_url, &msg.tx_blob, do_not_relay)
-                .await
-            {
+            // The relay goes through the wallet state: the core records the rings the
+            // transaction carries, stores them, and only then hands it to the daemon.
+            // The lock is released before the wallet actor is told about the spend.
+            let relayed = match &wallet_state {
+                Some(wallet_state) => {
+                    let mut state = wallet_state.lock().await;
+                    crate::core_rpc::broadcast_transaction(
+                        &msg.node_url,
+                        &msg.tx_blob,
+                        &mut state,
+                        do_not_relay,
+                    )
+                    .await
+                }
+                None => Err("Wallet actor not initialized".to_string()),
+            };
+            match relayed {
                 Ok(()) => {
                     log::info!("Transaction broadcast successful!");
 
@@ -987,12 +1021,9 @@ impl Notifiable<BroadcastTransaction> for TxBuilderActor {
 #[async_trait]
 impl Notifiable<CreateUnsignedTx> for TxBuilderActor {
     async fn notify(&mut self, msg: CreateUnsignedTx, _ctx: &Context<Self>) {
-        if let Some(wallet_addr) = &mut self.wallet_actor {
-            let wallet_data_result = wallet_addr.send(GetWalletData).await;
-            let wallet_height_result = wallet_addr.send(GetWalletHeight).await;
-
-            match (wallet_data_result, wallet_height_result) {
-                (Ok(wallet_data), Ok(wallet_height)) => {
+        if let Some(wallet_state) = self.wallet_state.clone() {
+            {
+                {
                     let node_url = msg.node_url;
                     let view_key_hex = msg.view_key_hex;
                     let pub_spend_key_hex = msg.pub_spend_key_hex;
@@ -1000,14 +1031,19 @@ impl Notifiable<CreateUnsignedTx> for TxBuilderActor {
                     let recipients = msg.recipients;
                     let selected_outputs = msg.selected_outputs;
                     let max_fee_per_weight = msg.max_fee_per_weight;
-                    let daemon_height = wallet_height.daemon_height;
 
                     spawn_local(async move {
-                        let fresh_daemon_height =
-                            match crate::core_rpc::get_daemon_height(&node_url).await {
-                                Ok(h) => h.max(daemon_height),
-                                Err(_) => daemon_height,
-                            };
+                        let queried_daemon_height =
+                            crate::core_rpc::get_daemon_height(&node_url).await;
+
+                        // As for a send: the state is this build's until it has answered.
+                        let mut state = wallet_state.lock().await;
+                        let wallet_data = wallet_snapshot(&state);
+                        let daemon_height = state.daemon_height;
+                        let fresh_daemon_height = match queried_daemon_height {
+                            Ok(h) => h.max(daemon_height),
+                            Err(_) => daemon_height,
+                        };
 
                         let stored_outputs: Vec<monero_rust::tx_builder::StoredOutputData> =
                             wallet_data
@@ -1032,17 +1068,7 @@ impl Notifiable<CreateUnsignedTx> for TxBuilderActor {
                                     }
                                     true
                                 })
-                                .map(|o| monero_rust::tx_builder::StoredOutputData {
-                                    tx_hash: o.tx_hash.clone(),
-                                    output_index: o.output_index,
-                                    amount: o.amount,
-                                    key: o.key.clone(),
-                                    key_offset: o.key_offset.clone(),
-                                    commitment_mask: o.commitment_mask.clone(),
-                                    subaddress: o.subaddress_index,
-                                    payment_id: o.payment_id.clone(),
-                                    received_output_bytes: o.received_output_bytes.clone(),
-                                })
+                                .map(monero_rust::tx_builder::StoredOutputData::from)
                                 .collect();
 
                         if stored_outputs.is_empty() {
@@ -1068,6 +1094,7 @@ impl Notifiable<CreateUnsignedTx> for TxBuilderActor {
                             stored_outputs,
                             &recipients,
                             max_fee_per_weight,
+                            &mut state,
                         )
                         .await
                         {
@@ -1092,12 +1119,13 @@ impl Notifiable<CreateUnsignedTx> for TxBuilderActor {
                                 .send_signal_to_dart();
                             }
                             Err(e) => {
+                                let err = ErrorResponse::from_string(&e);
                                 UnsignedTransactionCreatedResponse {
                                     success: false,
                                     error: Some(e),
-                                    error_code: None,
-                                    error_hint: None,
-                                    error_transient: None,
+                                    error_code: Some(err.code),
+                                    error_hint: err.hint,
+                                    error_transient: Some(err.transient),
                                     unsigned_tx_hex: None,
                                     fee: 0,
                                     recipients: vec![],
@@ -1106,19 +1134,6 @@ impl Notifiable<CreateUnsignedTx> for TxBuilderActor {
                             }
                         }
                     });
-                }
-                _ => {
-                    UnsignedTransactionCreatedResponse {
-                        success: false,
-                        error: Some("Failed to get wallet data".to_string()),
-                        error_code: None,
-                        error_hint: None,
-                        error_transient: None,
-                        unsigned_tx_hex: None,
-                        fee: 0,
-                        recipients: vec![],
-                    }
-                    .send_signal_to_dart();
                 }
             }
         } else {
@@ -1562,36 +1577,98 @@ impl Notifiable<PreviewUnsignedTx> for TxBuilderActor {
                 ),
             };
 
-            match result {
-                Ok(destinations) => UnsignedTransactionPreviewedResponse {
-                    success: true,
-                    error: None,
-                    error_code: None,
-                    error_hint: None,
-                    error_transient: None,
-                    destinations: destinations
-                        .into_iter()
-                        .map(|d| TransactionDestinationPreview {
-                            address: d.address,
-                            amount: d.amount,
-                            is_change: d.is_change,
-                            is_ours: d.is_ours,
-                        })
-                        .collect(),
-                }
-                .send_signal_to_dart(),
-                Err(error) => UnsignedTransactionPreviewedResponse {
-                    success: false,
-                    error: Some(error),
-                    error_code: None,
-                    error_hint: None,
-                    error_transient: None,
-                    destinations: vec![],
-                }
-                .send_signal_to_dart(),
+            match result.and_then(|preview| preview_response(&preview)) {
+                Ok(response) => response.send_signal_to_dart(),
+                Err(error) => preview_error_response(error).send_signal_to_dart(),
             }
         });
     }
+}
+
+/// The review of an unsigned transaction as the confirmation screen receives it: every
+/// transaction and destination the core reviewed, the totals, and the review itself as
+/// the opaque record a signing request must hand back.
+fn preview_response(
+    preview: &monero_rust::tx_builder::TransactionPreview,
+) -> Result<UnsignedTransactionPreviewedResponse, String> {
+    let review = serde_json::to_string(preview)
+        .map_err(|e| format!("Failed to encode the transaction review: {e}"))?;
+    Ok(UnsignedTransactionPreviewedResponse {
+        success: true,
+        error: None,
+        error_code: None,
+        error_hint: None,
+        error_transient: None,
+        transactions: preview
+            .transactions
+            .iter()
+            .map(|transaction| TransactionSummaryPreview {
+                source_account: transaction.source_account,
+                destinations: transaction
+                    .destinations
+                    .iter()
+                    .map(|d| TransactionDestinationPreview {
+                        address: d.address.clone(),
+                        amount: d.amount,
+                        is_change: d.is_change,
+                        is_ours: d.is_ours,
+                        is_dummy: d.is_dummy,
+                    })
+                    .collect(),
+                input_total: transaction.input_total,
+                fee: transaction.fee,
+                wallet_debit: transaction.wallet_debit,
+            })
+            .collect(),
+        transaction_count: preview.transaction_count as u64,
+        input_total: preview.input_total,
+        fee: preview.fee,
+        wallet_debit: preview.wallet_debit,
+        review: Some(review),
+    })
+}
+
+fn preview_error_response(error: String) -> UnsignedTransactionPreviewedResponse {
+    UnsignedTransactionPreviewedResponse {
+        success: false,
+        error: Some(error),
+        error_code: None,
+        error_hint: None,
+        error_transient: None,
+        transactions: vec![],
+        transaction_count: 0,
+        input_total: 0,
+        fee: 0,
+        wallet_debit: 0,
+        review: None,
+    }
+}
+
+/// The user's approval of a review, for the signer.
+///
+/// `review` is what `preview_response` handed out for the screen the user confirmed. The
+/// approval made from it is not what authorises the bytes: the signer previews the
+/// unsigned transaction again with the signing keys and refuses unless that gives this
+/// same review, so a transaction swapped after the user confirmed, or a review taken
+/// from another transaction, wallet or network, does not sign. The limits are the
+/// user's; a review whose totals exceed them is refused here.
+fn signing_approval(
+    review: &str,
+    max_total_fee: u64,
+    max_wallet_debit: u64,
+) -> Result<monero_rust::tx_builder::SigningApproval, String> {
+    if review.is_empty() {
+        return Err(
+            "Refusing to sign: no approved review was supplied. Preview the transaction, \
+             show it to the user, and send the review that preview returned"
+                .to_string(),
+        );
+    }
+    let reviewed: monero_rust::tx_builder::TransactionPreview = serde_json::from_str(review)
+        .map_err(|_| {
+            "Refusing to sign: the approved review is not a transaction review".to_string()
+        })?;
+    reviewed.approve(max_total_fee, max_wallet_debit)
 }
 
 #[async_trait]
@@ -1603,34 +1680,40 @@ impl Notifiable<SignUnsignedTx> for TxBuilderActor {
         let network = msg.network;
         let spend_secret_key_hex = msg.spend_secret_key_hex;
         let view_secret_key_hex = msg.view_secret_key_hex;
+        let review = msg.review;
+        let max_total_fee = msg.max_total_fee;
+        let max_wallet_debit = msg.max_wallet_debit;
 
         spawn_local(async move {
             let spend_secret_key_hex = spend_secret_key_hex.filter(|key| !key.is_empty());
             let view_secret_key_hex = view_secret_key_hex.filter(|key| !key.is_empty());
-            let result = match (spend_secret_key_hex, view_secret_key_hex) {
-                (Some(spend_hex), Some(view_hex)) => {
-                    decode_private_key_hex(&spend_hex, "spend secret key").and_then(|spend_key| {
-                        decode_private_key_hex(&view_hex, "view secret key").and_then(|view_key| {
+            let result =
+                signing_approval(&review, max_total_fee, max_wallet_debit).and_then(|approval| {
+                    match (spend_secret_key_hex, view_secret_key_hex) {
+                        (Some(spend_hex), Some(view_hex)) => {
+                            let spend_key = decode_private_key_hex(&spend_hex, "spend secret key")?;
+                            let view_key = decode_private_key_hex(&view_hex, "view secret key")?;
                             monero_rust::tx_builder::sign_unsigned_transaction_with_private_keys(
                                 spend_key,
                                 view_key,
                                 &unsigned_tx_hex,
                                 &network,
+                                &approval,
                             )
-                        })
-                    })
-                }
-                (None, None) => monero_rust::tx_builder::sign_unsigned_transaction(
-                    &seed,
-                    &unsigned_tx_hex,
-                    &network,
-                    &passphrase,
-                ),
-                _ => Err(
-                    "Both spend and view secret keys are required for key-based signing"
-                        .to_string(),
-                ),
-            };
+                        }
+                        (None, None) => monero_rust::tx_builder::sign_unsigned_transaction(
+                            &seed,
+                            &unsigned_tx_hex,
+                            &network,
+                            &passphrase,
+                            &approval,
+                        ),
+                        _ => Err(
+                            "Both spend and view secret keys are required for key-based signing"
+                                .to_string(),
+                        ),
+                    }
+                });
 
             match result {
                 Ok(result) => {
@@ -1979,7 +2062,7 @@ mod tests {
     fn create_output(
         amount: u64,
         tx_hash: &str,
-        output_index: u8,
+        output_index: u64,
         block_height: u64,
     ) -> monero_rust::WalletOutput {
         monero_rust::WalletOutput {
@@ -1992,13 +2075,145 @@ mod tests {
             subaddress_index: None,
             payment_id: None,
             received_output_bytes: String::new(),
+            global_index: None,
+            ring: None,
             block_height,
             spent: false,
             spent_height: None,
             key_image: format!("key_image_{}", output_index),
             is_coinbase: false,
             frozen: false,
+            export_height: None,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Signing is gated on the review the user approved
+    // -----------------------------------------------------------------------
+    //
+    // The unsigned txset is the one monero-wallet-cli wrote in Monero's own cold signing
+    // functional test (tests/functional_tests/cold_signing.py, v0.18 regtest), copied
+    // from the core's test vectors, and the seed is that test's published wallet.
+
+    const COLD_SEED: &str = "velvet lymph giddy number token physics poetry unquoted nibs useful \
+         sabotage limits benches lifestyle eden nitrogen anvil fewest avoid batch vials \
+         washing fences goat unquoted";
+    const COLD_FEE: u64 = 2_599_200_000;
+
+    fn cold_unsigned_tx_hex() -> String {
+        hex::encode(include_bytes!(
+            "../../tests/vectors/cold_signing_regtest_v0_18_5_0/unsigned_monero_tx"
+        ))
+    }
+
+    fn cold_preview() -> UnsignedTransactionPreviewedResponse {
+        let preview = monero_rust::tx_builder::preview_unsigned_transaction_from_seed(
+            COLD_SEED,
+            &cold_unsigned_tx_hex(),
+            "mainnet",
+            "",
+        )
+        .expect("the cold wallet previews its own unsigned txset");
+        preview_response(&preview).expect("the review encodes")
+    }
+
+    fn sign_cold(
+        review: &str,
+        max_total_fee: u64,
+        max_wallet_debit: u64,
+    ) -> Result<monero_rust::tx_builder::OfflineSignResult, String> {
+        let approval = signing_approval(review, max_total_fee, max_wallet_debit)?;
+        monero_rust::tx_builder::sign_unsigned_transaction(
+            COLD_SEED,
+            &cold_unsigned_tx_hex(),
+            "mainnet",
+            "",
+            &approval,
+        )
+    }
+
+    #[test]
+    fn the_preview_shows_every_transaction_and_the_totals() {
+        let response = cold_preview();
+        assert!(response.success);
+        assert_eq!(response.transaction_count, 1);
+        assert_eq!(response.transactions.len(), 1);
+        let transaction = &response.transactions[0];
+        assert_eq!(transaction.source_account, 0);
+        assert_eq!(response.fee, COLD_FEE);
+        assert_eq!(transaction.fee, COLD_FEE);
+        assert_eq!(response.input_total, transaction.input_total);
+        // The test wallet pays one XMR to its own address, so only the fee leaves it.
+        assert_eq!(response.wallet_debit, COLD_FEE);
+        assert_eq!(transaction.wallet_debit, COLD_FEE);
+
+        let destinations = &transaction.destinations;
+        assert_eq!(destinations.len(), 2);
+        assert!(destinations.iter().all(|d| d.is_ours && !d.is_dummy));
+        let payment: Vec<_> = destinations.iter().filter(|d| !d.is_change).collect();
+        let change: Vec<_> = destinations.iter().filter(|d| d.is_change).collect();
+        assert_eq!(payment.len(), 1);
+        assert_eq!(payment[0].amount, 1_000_000_000_000);
+        assert_eq!(change.len(), 1);
+        assert_eq!(
+            transaction.input_total,
+            payment[0].amount + change[0].amount + COLD_FEE
+        );
+        assert!(response.review.is_some());
+    }
+
+    #[test]
+    fn the_review_the_user_approved_signs() {
+        let response = cold_preview();
+        let review = response.review.expect("a review");
+        let signed = sign_cold(&review, response.fee, response.wallet_debit)
+            .expect("the approved review signs the transaction it reviewed");
+        assert_eq!(signed.fee, COLD_FEE);
+    }
+
+    #[test]
+    fn signing_without_a_review_is_refused() {
+        for review in ["", "{}", "not a review"] {
+            let error = sign_cold(review, u64::MAX, u64::MAX).expect_err("no review, no signature");
+            assert!(error.starts_with("Refusing to sign"), "{error}");
+        }
+    }
+
+    /// The review is checked against a fresh preview of the bytes being signed, so a
+    /// record that says anything else - here, a lower fee than the transaction pays -
+    /// does not authorise them.
+    #[test]
+    fn a_review_that_differs_from_the_transaction_is_refused() {
+        let response = cold_preview();
+        let mut review: serde_json::Value =
+            serde_json::from_str(&response.review.expect("a review")).expect("review is JSON");
+        review["fee"] = serde_json::json!(1);
+        let error = sign_cold(&review.to_string(), response.fee, response.wallet_debit)
+            .expect_err("an edited review must not sign");
+        assert!(
+            error.contains("differs from the approved review"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_review_over_the_approved_limits_is_refused() {
+        let response = cold_preview();
+        let review = response.review.expect("a review");
+
+        let error = sign_cold(&review, response.fee - 1, response.wallet_debit)
+            .expect_err("a fee over the limit must not sign");
+        assert!(
+            error.contains("total fee exceeds the approved limit"),
+            "{error}"
+        );
+
+        let error = sign_cold(&review, response.fee, response.wallet_debit - 1)
+            .expect_err("a debit over the limit must not sign");
+        assert!(
+            error.contains("wallet debit exceeds the approved limit"),
+            "{error}"
+        );
     }
 
     // Helper function to simulate the input selection logic using core

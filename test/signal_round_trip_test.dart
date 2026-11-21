@@ -100,6 +100,61 @@ void main() {
       expect(restored.frozen, true);
     });
 
+    test('with globalIndex and exportHeight', () {
+      final original = OwnedOutput(
+        txHash: 'tx_indexed',
+        // A coinbase transaction can have more than 255 outputs.
+        outputIndex: 300,
+        amount: 100,
+        amountXmr: '0.000000000100',
+        key: 'k',
+        keyOffset: 'o',
+        commitmentMask: 'm',
+        receivedOutputBytes: 'b',
+        globalIndex: 123456789,
+        blockHeight: 999,
+        spent: false,
+        keyImage: 'ki',
+        isCoinbase: true,
+        exportHeight: 990,
+      );
+
+      final json = original.toJson();
+      expect(json['output_index'], 300);
+      expect(json['global_index'], 123456789);
+      expect(json['export_height'], 990);
+
+      final restored = OwnedOutput.fromJson(json);
+      expect(restored.outputIndex, 300);
+      expect(restored.globalIndex, 123456789);
+      expect(restored.exportHeight, 990);
+    });
+
+    test('without globalIndex the key is left out and reads back null', () {
+      final original = OwnedOutput(
+        txHash: 'tx_pool',
+        outputIndex: 0,
+        amount: 100,
+        amountXmr: '0.000000000100',
+        key: 'k',
+        keyOffset: 'o',
+        commitmentMask: 'm',
+        receivedOutputBytes: 'b',
+        blockHeight: 0,
+        spent: false,
+        keyImage: 'ki',
+        isCoinbase: false,
+      );
+
+      final json = original.toJson();
+      expect(json.containsKey('global_index'), isFalse);
+      expect(json.containsKey('export_height'), isFalse);
+
+      final restored = OwnedOutput.fromJson(json);
+      expect(restored.globalIndex, isNull);
+      expect(restored.exportHeight, isNull);
+    });
+
     test('with paymentId', () {
       final original = OwnedOutput(
         txHash: 'tx2',
@@ -405,6 +460,7 @@ void main() {
       );
 
       final req = RestoreWalletDataRequest(
+        requestId: 'load-1',
         seed: 'test seed',
         network: 'stagenet',
         outputs: [output],
@@ -417,6 +473,7 @@ void main() {
       );
 
       final json = {
+        'request_id': req.requestId,
         'seed': req.seed,
         'network': req.network,
         'outputs': req.outputs.map((e) => e.toJson()).toList(),
@@ -436,6 +493,104 @@ void main() {
       expect(outputJson['spent_height'], 45);
       expect(json['block_hashes_json'], '{"hashes":["abc"]}');
       expect(json['pending_state_json'], '{"pending":[]}');
+    });
+  });
+
+  group('Ring storage signals', () {
+    test('RingStorage serializes for RestoreWalletDataRequest', () {
+      const storage = RingStorage(
+        walletId: 'wallet-a',
+        keyHex: 'aabb',
+        saltHex: 'ccdd',
+        ringDatabaseJson: '{"rings":{}}',
+      );
+      final json = storage.toJson();
+      expect(json['wallet_id'], 'wallet-a');
+      expect(json['key_hex'], 'aabb');
+      expect(json['salt_hex'], 'ccdd');
+      expect(json['ring_database_json'], '{"rings":{}}');
+    });
+
+    test('a wallet with no stored rings leaves the database out', () {
+      const storage = RingStorage(
+        walletId: 'new-wallet',
+        keyHex: 'aabb',
+        saltHex: 'ccdd',
+      );
+      final json = storage.toJson();
+      expect(json.containsKey('ring_database_json'), isFalse);
+    });
+
+    test('RestoreWalletDataRequest holds ring storage', () {
+      const req = RestoreWalletDataRequest(
+        requestId: 'load-rings',
+        seed: 'seed words',
+        network: 'stagenet',
+        outputs: [],
+        daemonHeight: 2000,
+        currentHeight: 1500,
+        ringStorage: RingStorage(
+          walletId: 'wallet-a',
+          keyHex: 'aabb',
+          saltHex: 'ccdd',
+        ),
+      );
+      expect(req.ringStorage?.walletId, 'wallet-a');
+    });
+
+    test('StoreRingDatabaseUpdate parses', () {
+      final json = jsonDecode(
+        jsonEncode({
+          'request_id': 'rings-00-1',
+          'wallet_id': 'wallet-a',
+          'encrypted_data': 'Y2lwaGVydGV4dA==',
+          'ring_database_json': '{"rings":{}}',
+        }),
+      );
+      final update = StoreRingDatabaseUpdate.fromJson(
+        json as Map<String, dynamic>,
+      );
+      expect(update.requestId, 'rings-00-1');
+      expect(update.walletId, 'wallet-a');
+      expect(update.encryptedData, 'Y2lwaGVydGV4dA==');
+      expect(update.ringDatabaseJson, '{"rings":{}}');
+    });
+
+    test('RingDatabaseStoredRequest answers a store request', () {
+      const ok = RingDatabaseStoredRequest(
+        requestId: 'rings-00-1',
+        success: true,
+      );
+      expect(ok.requestId, 'rings-00-1');
+      expect(ok.success, true);
+      expect(ok.error, isNull);
+
+      const refused = RingDatabaseStoredRequest(
+        requestId: 'rings-00-2',
+        success: false,
+        error: 'quota exceeded',
+      );
+      expect(refused.error, 'quota exceeded');
+    });
+
+    test('WalletDataRestoredResponse parses a failure', () {
+      final json = jsonDecode(
+        jsonEncode({
+          'request_id': 'load-1',
+          'success': false,
+          'error': 'Ring database not restored: unreadable',
+          'error_code': 1105,
+          'error_hint': 'Load the wallet with its ring storage',
+          'error_transient': false,
+        }),
+      );
+      final resp = WalletDataRestoredResponse.fromJson(
+        json as Map<String, dynamic>,
+      );
+      expect(resp.requestId, 'load-1');
+      expect(resp.success, false);
+      expect(resp.errorCode, 1105);
+      expect(resp.errorTransient, false);
     });
   });
 
@@ -505,6 +660,9 @@ void main() {
             '148d78d2aba7dbca5cd8f6abcfb0b3c009ffbdbea1ff373d50ed94d78286640e',
         viewSecretKeyHex:
             '49774391fa5e8d249fc2c5b45dadef13534bf2483dede880dac88f061e809100',
+        review: '{"transactions":[]}',
+        maxTotalFee: 2599200000,
+        maxWalletDebit: 1002599200000,
       );
 
       final json = {
@@ -517,11 +675,17 @@ void main() {
           'spend_secret_key_hex': req.spendSecretKeyHex,
         if (req.viewSecretKeyHex != null)
           'view_secret_key_hex': req.viewSecretKeyHex,
+        'review': req.review,
+        'max_total_fee': req.maxTotalFee,
+        'max_wallet_debit': req.maxWalletDebit,
       };
 
       expect(json['unsigned_tx_hex'], startsWith('4d6f6e65726f'));
       expect(json['spend_secret_key_hex'], hasLength(64));
       expect(json['view_secret_key_hex'], hasLength(64));
+      expect(json['review'], '{"transactions":[]}');
+      expect(json['max_total_fee'], 2599200000);
+      expect(json['max_wallet_debit'], 1002599200000);
     });
   });
 
@@ -916,6 +1080,90 @@ void main() {
       expect(response.fee, 50000000);
       expect(response.recipients.length, 1);
       expect(response.recipients[0].address, '5dest1');
+    });
+  });
+
+  group('RustSignal: UnsignedTransactionPreviewedResponse', () {
+    test('a review with its transactions, totals and record', () {
+      final json = jsonDecode(
+        jsonEncode({
+          'success': true,
+          'error': null,
+          'error_code': null,
+          'error_hint': null,
+          'error_transient': null,
+          'transactions': [
+            {
+              'source_account': 0,
+              'destinations': [
+                {
+                  'address': '4recipient',
+                  'amount': 1000000000000,
+                  'is_change': false,
+                  'is_ours': false,
+                  'is_dummy': false,
+                },
+                {
+                  'address': '4change',
+                  'amount': 69364735717119,
+                  'is_change': true,
+                  'is_ours': true,
+                  'is_dummy': false,
+                },
+              ],
+              'input_total': 70367334917119,
+              'fee': 2599200000,
+              'wallet_debit': 1002599200000,
+            },
+          ],
+          'transaction_count': 1,
+          'input_total': 70367334917119,
+          'fee': 2599200000,
+          'wallet_debit': 1002599200000,
+          'review': '{"opaque":true}',
+        }),
+      );
+
+      final resp = UnsignedTransactionPreviewedResponse.fromJson(
+        json as Map<String, dynamic>,
+      );
+      expect(resp.success, true);
+      expect(resp.transactionCount, 1);
+      expect(resp.transactions, hasLength(1));
+      expect(resp.transactions[0].sourceAccount, 0);
+      expect(resp.transactions[0].destinations, hasLength(2));
+      expect(resp.transactions[0].destinations[0].isOurs, false);
+      expect(resp.transactions[0].destinations[1].isChange, true);
+      expect(resp.transactions[0].destinations[1].isDummy, false);
+      expect(resp.transactions[0].fee, 2599200000);
+      expect(resp.fee, 2599200000);
+      expect(resp.walletDebit, 1002599200000);
+      expect(resp.review, '{"opaque":true}');
+    });
+
+    test('a failed preview carries no review', () {
+      final json = jsonDecode(
+        jsonEncode({
+          'success': false,
+          'error': 'Invalid unsigned tx hex',
+          'error_code': null,
+          'error_hint': null,
+          'error_transient': null,
+          'transactions': [],
+          'transaction_count': 0,
+          'input_total': 0,
+          'fee': 0,
+          'wallet_debit': 0,
+          'review': null,
+        }),
+      );
+
+      final resp = UnsignedTransactionPreviewedResponse.fromJson(
+        json as Map<String, dynamic>,
+      );
+      expect(resp.success, false);
+      expect(resp.transactions, isEmpty);
+      expect(resp.review, isNull);
     });
   });
 

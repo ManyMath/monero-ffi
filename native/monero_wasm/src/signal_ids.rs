@@ -49,6 +49,7 @@ pub const START_UR_ENCODER_REQUEST: u32 = 42;
 pub const STOP_UR_ENCODER_REQUEST: u32 = 43;
 pub const UR_DECODE_FRAME_REQUEST: u32 = 44;
 pub const RESET_UR_DECODER_REQUEST: u32 = 45;
+pub const RING_DATABASE_STORED_REQUEST: u32 = 46;
 
 // -- RustSignal IDs (Rust -> Dart) --
 pub const MONERO_TEST_RESPONSE: u32 = 101;
@@ -92,6 +93,8 @@ pub const EXPORT_KEYS_FILE_RESPONSE: u32 = 138;
 pub const QR_FRAME_RESPONSE: u32 = 139;
 pub const UR_DECODE_PROGRESS_RESPONSE: u32 = 140;
 pub const UR_DECODE_COMPLETE_RESPONSE: u32 = 141;
+pub const WALLET_DATA_RESTORED_RESPONSE: u32 = 142;
+pub const STORE_RING_DATABASE_UPDATE: u32 = 143;
 
 /// Maps a RustSignal type name to its numeric ID.
 #[cfg(not(target_arch = "wasm32"))]
@@ -138,6 +141,8 @@ pub(crate) fn rust_signal_id_for_name(name: &str) -> u32 {
         "QrFrameResponse" => QR_FRAME_RESPONSE,
         "UrDecodeProgressResponse" => UR_DECODE_PROGRESS_RESPONSE,
         "UrDecodeCompleteResponse" => UR_DECODE_COMPLETE_RESPONSE,
+        "WalletDataRestoredResponse" => WALLET_DATA_RESTORED_RESPONSE,
+        "StoreRingDatabaseUpdate" => STORE_RING_DATABASE_UPDATE,
         _ => {
             eprintln!("unknown RustSignal type name: {name}");
             0
@@ -226,6 +231,9 @@ pub(crate) fn route_dart_signal(signal_id: u32, data: Vec<u8>) -> Result<(), Str
         STOP_UR_ENCODER_REQUEST => crate::ffi_web::dispatch_stop_ur_encoder_request(json_str),
         UR_DECODE_FRAME_REQUEST => crate::ffi_web::dispatch_ur_decode_frame_request(json_str),
         RESET_UR_DECODER_REQUEST => crate::ffi_web::dispatch_reset_ur_decoder_request(json_str),
+        RING_DATABASE_STORED_REQUEST => {
+            crate::ffi_web::dispatch_ring_database_stored_request(json_str)
+        }
         _ => Err(format!("unknown signal_id: {signal_id}")),
     };
     result

@@ -64,7 +64,11 @@ pub struct StoreOutputs {
     pub network: String,
     pub outputs: Vec<monero_rust::WalletOutput>,
     pub daemon_height: u64,
-    pub block_hashes: Vec<(u64, String)>,
+    pub block_hashes: Vec<(u64, monero_rust::BlockId)>,
+    /// Every key image the batch's blocks spent, with the ring it was spent in. The
+    /// wallet's own are recorded in its ring database, so that an output this wallet
+    /// spent is never spent again with a different ring.
+    pub spent_rings: Vec<(String, Vec<u64>)>,
     /// The value of `wallet::hydration_seq()` when the scan that produced this batch
     /// started. The actor drops the batch if a wallet has been loaded since - see the
     /// HYDRATION_SEQ comment in actors/wallet.rs.
@@ -74,16 +78,6 @@ pub struct StoreOutputs {
 #[derive(Debug, Clone)]
 pub struct MarkOutputsSpent {
     pub output_keys: Vec<String>, // "txHash:outputIndex" format
-}
-
-#[derive(Debug, Clone)]
-pub struct GetWalletHeight;
-
-#[derive(Debug, Clone)]
-pub struct WalletHeight {
-    #[allow(dead_code)]
-    pub current_height: u64,
-    pub daemon_height: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -170,7 +164,7 @@ pub struct HandleReorg {
 
 #[derive(Debug, Clone)]
 pub struct RecordBlockHashes {
-    pub block_hashes: Vec<(u64, String)>,
+    pub block_hashes: Vec<(u64, monero_rust::BlockId)>,
     pub daemon_height: u64,
 }
 
@@ -230,6 +224,11 @@ pub struct SignUnsignedTx {
     pub network: String,
     pub spend_secret_key_hex: Option<String>,
     pub view_secret_key_hex: Option<String>,
+    /// The review the user approved, as `UnsignedTransactionPreviewedResponse.review`
+    /// carried it, and the limits they approved it under.
+    pub review: String,
+    pub max_total_fee: u64,
+    pub max_wallet_debit: u64,
 }
 
 #[derive(Debug, Clone)]

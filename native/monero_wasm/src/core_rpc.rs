@@ -59,7 +59,7 @@ pub(crate) async fn fetch_blocks_batch_with_url(
 pub(crate) async fn fetch_blocks_batch_with_history_url(
     node_url: &str,
     start_height: u64,
-    known_hashes: &[(u64, String)],
+    known_hashes: &[(u64, monero_rust::BlockId)],
     prune: bool,
 ) -> Result<(monero_rust::FetchedBlocks, u64), String> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -200,6 +200,7 @@ pub(crate) async fn create_transaction(
     stored_outputs: Vec<monero_rust::native::StoredOutputData>,
     recipients: &[(String, u64)],
     passphrase: &str,
+    wallet_state: &mut monero_rust::WalletState,
 ) -> Result<monero_rust::native::TransactionResult, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -210,6 +211,7 @@ pub(crate) async fn create_transaction(
             stored_outputs,
             recipients,
             passphrase,
+            wallet_state,
         )
         .await
     }
@@ -227,6 +229,7 @@ pub(crate) async fn create_transaction(
             stored_outputs,
             recipients,
             passphrase,
+            wallet_state,
         )
         .await
     }
@@ -239,6 +242,7 @@ pub(crate) async fn sweep_all(
     stored_outputs: Vec<monero_rust::native::StoredOutputData>,
     destination_address: &str,
     passphrase: &str,
+    wallet_state: &mut monero_rust::WalletState,
 ) -> Result<monero_rust::native::TransactionResult, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -249,6 +253,7 @@ pub(crate) async fn sweep_all(
             stored_outputs,
             destination_address,
             passphrase,
+            wallet_state,
         )
         .await
     }
@@ -266,19 +271,31 @@ pub(crate) async fn sweep_all(
             stored_outputs,
             destination_address,
             passphrase,
+            wallet_state,
         )
         .await
     }
 }
 
+/// Relay signed transaction bytes. The core first records the rings the transaction
+/// carries in `wallet_state` and stores them through its ring persister, and relays only
+/// once that has succeeded; a ring that differs from the one recorded for a key image is
+/// refused.
 pub(crate) async fn broadcast_transaction(
     node_url: &str,
     tx_blob_hex: &str,
+    wallet_state: &mut monero_rust::WalletState,
     do_not_relay: bool,
 ) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        monero_rust::native::broadcast_transaction(node_url, tx_blob_hex, do_not_relay).await
+        monero_rust::native::broadcast_raw_transaction(
+            node_url,
+            tx_blob_hex,
+            wallet_state,
+            do_not_relay,
+        )
+        .await
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -287,7 +304,13 @@ pub(crate) async fn broadcast_transaction(
         let rpc = Rpc::new_with_connection(crate::rpc_adapter::WasmRpcAdapter::new(
             node_url.to_string(),
         ));
-        monero_rust::native::broadcast_transaction_with_rpc(&rpc, tx_blob_hex, do_not_relay).await
+        monero_rust::native::broadcast_raw_transaction_with_rpc(
+            &rpc,
+            tx_blob_hex,
+            wallet_state,
+            do_not_relay,
+        )
+        .await
     }
 }
 
@@ -299,6 +322,7 @@ pub(crate) async fn create_unsigned_transaction(
     stored_outputs: Vec<monero_rust::native::StoredOutputData>,
     recipients: &[(String, u64)],
     max_fee_per_weight: Option<u64>,
+    wallet_state: &mut monero_rust::WalletState,
 ) -> Result<monero_rust::native::UnsignedTransactionResult, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -310,6 +334,7 @@ pub(crate) async fn create_unsigned_transaction(
             stored_outputs,
             recipients,
             max_fee_per_weight,
+            wallet_state,
         )
         .await
     }
@@ -328,6 +353,7 @@ pub(crate) async fn create_unsigned_transaction(
             stored_outputs,
             recipients,
             max_fee_per_weight,
+            wallet_state,
         )
         .await
     }

@@ -30,7 +30,7 @@ pub async fn create_actors() {
     let wallet_actor = WalletActor::new(wallet_addr.clone());
 
     let mut tx_builder_actor = TxBuilderActor::new(tx_builder_addr.clone());
-    tx_builder_actor.set_wallet_actor(wallet_addr.clone());
+    tx_builder_actor.set_wallet_actor(wallet_addr.clone(), wallet_actor.shared_state());
 
     let storage_actor = StorageActor::new(storage_addr.clone());
     let ur_actor = UrActor::new(ur_addr.clone());

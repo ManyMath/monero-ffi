@@ -82,7 +82,7 @@ macro_rules! dart_signal {
     };
 }
 
-// All 45 DartSignal types
+// All 46 DartSignal types
 dart_signal!(MoneroTestRequest, monero_test_request);
 dart_signal!(CreateWalletRequest, create_wallet_request);
 dart_signal!(StartSyncRequest, start_sync_request);
@@ -140,6 +140,7 @@ dart_signal!(StartUrEncoderRequest, start_ur_encoder_request);
 dart_signal!(StopUrEncoderRequest, stop_ur_encoder_request);
 dart_signal!(UrDecodeFrameRequest, ur_decode_frame_request);
 dart_signal!(ResetUrDecoderRequest, reset_ur_decoder_request);
+dart_signal!(RingDatabaseStoredRequest, ring_database_stored_request);
 
 // ---------------------------------------------------------------------------
 // Rust -> Dart callback (wasm32: JS callback, native: C FFI callback)
@@ -255,6 +256,8 @@ impl_send_to_dart! {
     QrFrameResponse => "QrFrameResponse",
     UrDecodeProgressResponse => "UrDecodeProgressResponse",
     UrDecodeCompleteResponse => "UrDecodeCompleteResponse",
+    WalletDataRestoredResponse => "WalletDataRestoredResponse",
+    StoreRingDatabaseUpdate => "StoreRingDatabaseUpdate",
 }
 
 // ---------------------------------------------------------------------------

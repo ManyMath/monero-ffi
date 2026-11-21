@@ -1,5 +1,5 @@
 use crate::ffi_web::SendToDart;
-// The four *Request types this actor listens for are never named here: each
+// The *Request types this actor listens for are never named here: each
 // get_<signal>_receiver() returns an already-typed receiver, so they come in inferred.
 use crate::error_codes::{ERR_DECRYPTION, ERR_ENCRYPTION, ERR_INVALID_KEY, ErrorResponse};
 use crate::signals::{
@@ -19,7 +19,30 @@ impl StorageActor {
         tokio_with_wasm::alias::spawn(Self::listen_to_load_requests(self_addr.clone()));
         tokio_with_wasm::alias::spawn(Self::listen_to_derive_key_requests(self_addr.clone()));
         tokio_with_wasm::alias::spawn(Self::listen_to_save_with_key_requests(self_addr));
+        tokio_with_wasm::alias::spawn(Self::listen_to_ring_database_stored());
         StorageActor {}
+    }
+
+    /// Dart's answers to `StoreRingDatabaseUpdate`. They go straight to the write that is
+    /// waiting, not through an actor: the wallet state is locked by the build or relay
+    /// that asked for the write, and it is this answer that lets it go on.
+    async fn listen_to_ring_database_stored() {
+        let mut receiver = crate::ffi_web::get_ring_database_stored_request_receiver();
+        while let Some(answer) = receiver.recv().await {
+            let outcome = if answer.success {
+                Ok(())
+            } else {
+                Err(answer
+                    .error
+                    .unwrap_or_else(|| "the ring database was not stored".to_string()))
+            };
+            if !crate::ring_storage::confirm_stored(&answer.request_id, outcome) {
+                log::warn!(
+                    "Ring database store answer {} matches no write that is waiting",
+                    answer.request_id
+                );
+            }
+        }
     }
 
     async fn listen_to_save_requests(mut self_addr: Address<Self>) {

@@ -151,6 +151,26 @@ impl ErrorResponse {
             return Self::new(ERR_INVALID_NETWORK, message)
                 .with_hint("Expected mainnet, testnet, or stagenet");
         }
+        // The core refuses to build or relay unless the wallet's ring database is
+        // stored. Checked before the RPC and transaction rules below, which the wrapped
+        // forms of these messages would otherwise match.
+        if lower.contains("failed to persist the ring database") {
+            return Self::new(ERR_RING_STORAGE, message)
+                .with_hint(
+                    "The wallet's rings could not be saved, so nothing was sent. Check that \
+                     wallet storage is available and try again",
+                )
+                .transient();
+        }
+        if lower.contains("no ring persister")
+            || lower.contains("its ring database was not")
+            || lower.contains("ring database not restored")
+        {
+            return Self::new(ERR_RING_STORAGE, message).with_hint(
+                "Load the wallet with its ring storage (RestoreWalletDataRequest.ring_storage) \
+                 before sending from it",
+            );
+        }
         if lower.contains("address") && lower.contains("invalid") {
             return Self::new(ERR_INVALID_ADDRESS, message);
         }
@@ -191,6 +211,7 @@ pub(crate) const ERR_NO_OUTPUTS: u32 = 1101;
 pub(crate) const ERR_INSUFFICIENT_FUNDS: u32 = 1102;
 pub(crate) const ERR_ENCRYPTION: u32 = 1103;
 pub(crate) const ERR_DECRYPTION: u32 = 1104;
+pub(crate) const ERR_RING_STORAGE: u32 = 1105;
 pub(crate) const ERR_TX_BUILD_FAILED: u32 = 1200;
 pub(crate) const ERR_TX_DOUBLE_SPEND: u32 = 1202;
 pub(crate) const ERR_RPC_CONNECTION: u32 = 2000;
@@ -212,6 +233,38 @@ mod tests {
         let error = validate_node_url_for_network("http://node.example", Network::Mainnet, false)
             .unwrap_err();
         assert_eq!(error.code, ERR_RPC_MAINNET_HTTP_NOT_ALLOWED);
+    }
+
+    /// The texts are the core's. A send that was refused because the rings could not be
+    /// saved is worth retrying; one refused because the wallet was loaded without ring
+    /// storage is not, until it is loaded with it.
+    #[test]
+    fn classifies_ring_storage_errors() {
+        let failed_write = ErrorResponse::from_string(
+            "Transaction building failed: Failed to persist the ring database: No answer that \
+             the ring database was stored within 30 seconds",
+        );
+        assert_eq!(failed_write.code, ERR_RING_STORAGE);
+        assert!(failed_write.transient);
+
+        for message in [
+            "Broadcast failed: The ring database has changes and no ring persister to store \
+             them; call WalletState::set_ring_persister first",
+            "Transaction building failed: This wallet state was loaded from storage but its \
+             ring database was not: call restore_ring_database first",
+            "Ring database not restored: The stored ring database could not be read: EOF",
+        ] {
+            let error = ErrorResponse::from_string(message);
+            assert_eq!(error.code, ERR_RING_STORAGE, "{message}");
+            assert!(!error.transient, "{message}");
+            assert!(
+                error
+                    .hint
+                    .as_deref()
+                    .is_some_and(|hint| hint.contains("ring_storage")),
+                "{message}"
+            );
+        }
     }
 
     #[test]

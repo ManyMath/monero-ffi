@@ -74,6 +74,31 @@ pub(crate) fn pre_resolve_bip39(
     }
 }
 
+/// The id of the block at `height`, for the wallet's record of the chain. The core keeps
+/// block ids as 32 bytes; a scan result carries them as hex. A hash that is not a block
+/// id is left out, as the core's own batch processing does.
+fn block_id(height: u64, hash_hex: &str) -> Option<(u64, monero_rust::BlockId)> {
+    monero_rust::block_id_from_hex(hash_hex)
+        .ok()
+        .map(|id| (height, id))
+}
+
+/// The wallet's own spends a batch saw, each with the ring it was spent in, for the ring
+/// database. The key images are every key image the blocks spent; the core keeps the
+/// rings of those that are this wallet's.
+fn spent_rings_of(results: &[monero_rust::BlockScanResult]) -> Vec<(String, Vec<u64>)> {
+    results
+        .iter()
+        .flat_map(|result| {
+            result
+                .spent_key_images
+                .iter()
+                .cloned()
+                .zip(result.spent_key_image_rings.iter().cloned())
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Double-buffered prefetch infrastructure
 // ---------------------------------------------------------------------------
@@ -231,8 +256,23 @@ enum ScanType {
     MultiWallet,
 }
 
+/// The wallet's core state: its outputs, chain position, pending spends and ring database.
+///
+/// The transaction builder shares it with the wallet actor, because the core's builders
+/// and its relay take the state itself: they record the ring of every input in it and
+/// store the ring database through its persister before anything goes to a daemon. A
+/// build runs in a task of its own and holds the lock for as long as it takes, so the
+/// state cannot change under it and two builds cannot choose rings for the same output
+/// at once; the actor's handlers wait their turn.
+pub(crate) type SharedWalletState = std::sync::Arc<::tokio::sync::Mutex<monero_rust::WalletState>>;
+
 pub struct WalletActor {
-    core_state: monero_rust::WalletState,
+    core_state: SharedWalletState,
+    /// The stored wallet the ring persister set on `core_state` writes to, once a
+    /// `RestoreWalletDataRequest` has named one.
+    ring_wallet_id: Option<String>,
+    /// Where the ring persister sends its store requests: Dart, except in tests.
+    ring_outbox: crate::ring_storage::RingOutbox,
     address: String,
     seed: Option<Zeroizing<String>>,
     network: Option<String>,
@@ -264,21 +304,28 @@ impl WalletActor {
     /// The chain height this wallet believes it has seen. Test-only: the harm a batch
     /// from another wallet does is not only the outputs it adds but the chain position it
     /// moves this wallet to, together with the block hashes it records there.
-    pub(crate) fn daemon_height_for_test(&self) -> u64 {
-        self.core_state.daemon_height
+    pub(crate) async fn daemon_height_for_test(&self) -> u64 {
+        self.core_state.lock().await.daemon_height
     }
 
     /// How far this wallet believes it has scanned. A reorg rolls it back, so applying one
     /// wallet's reorg to another rewinds a wallet that never saw that fork.
-    pub(crate) fn current_height_for_test(&self) -> u64 {
-        self.core_state.current_height
+    pub(crate) async fn current_height_for_test(&self) -> u64 {
+        self.core_state.lock().await.current_height
     }
 
-    pub(crate) fn block_hash_for_test(&self, height: u64) -> Option<String> {
+    pub(crate) async fn block_hash_for_test(&self, height: u64) -> Option<String> {
         self.core_state
+            .lock()
+            .await
             .block_hashes
             .get_hash(height)
-            .map(String::from)
+            .map(hex::encode)
+    }
+
+    /// Send the ring persister's store requests to `outbox` instead of to Dart.
+    pub(crate) fn set_ring_outbox_for_test(&mut self, outbox: crate::ring_storage::RingOutbox) {
+        self.ring_outbox = outbox;
     }
 }
 
@@ -313,7 +360,11 @@ impl WalletActor {
         _owned_tasks.spawn(Self::listen_to_export_keys_file());
 
         WalletActor {
-            core_state: monero_rust::WalletState::new(),
+            core_state: std::sync::Arc::new(::tokio::sync::Mutex::new(
+                monero_rust::WalletState::new(),
+            )),
+            ring_wallet_id: None,
+            ring_outbox: crate::ring_storage::dart_outbox(),
             address: String::new(),
             seed: None,
             network: None,
@@ -334,6 +385,80 @@ impl WalletActor {
             multi_wallet_scan_node_url: String::new(),
             multi_wallet_scan_wallets: Vec::new(),
         }
+    }
+
+    /// The core state, for the transaction builder to build and relay with.
+    pub(crate) fn shared_state(&self) -> SharedWalletState {
+        self.core_state.clone()
+    }
+
+    /// Whether `seed` on `network` is a wallet other than the one this actor holds.
+    fn holds_a_different_wallet(&self, seed: &str, network: &str) -> bool {
+        self.seed.as_deref().is_some_and(|held| held != seed)
+            || self.network.as_deref().is_some_and(|held| held != network)
+    }
+
+    /// Start over for another wallet. The state belongs to one wallet: its ring database
+    /// and the persister that stores it must not carry over to the next, or one wallet's
+    /// rings end up in another's storage.
+    fn start_another_wallet(&mut self, core_state: &mut monero_rust::WalletState) {
+        *core_state = monero_rust::WalletState::new();
+        self.ring_wallet_id = None;
+    }
+
+    /// Load the wallet's stored ring database and set where changes to it are stored.
+    ///
+    /// The stored database is merged into the rings already held, which is what makes
+    /// hydrating the same wallet again safe: neither copy replaces the other. If the two
+    /// disagree, the stored one cannot be read or the storage key is unusable, the state
+    /// is left with no rings loaded and no persister, and the core refuses to build or
+    /// relay from it.
+    fn restore_rings(
+        &mut self,
+        core_state: &mut monero_rust::WalletState,
+        storage: RingStorage,
+    ) -> Result<(), String> {
+        let restored = crate::ring_storage::SignalRingPersister::new(
+            &storage.wallet_id,
+            &storage.key_hex,
+            &storage.salt_hex,
+            self.ring_outbox.clone(),
+        )
+        .and_then(|persister| {
+            let stored =
+                crate::ring_storage::stored_ring_database(storage.ring_database_json.as_deref())?;
+            core_state.restore_ring_database(stored)?;
+            Ok(persister)
+        });
+        match restored {
+            Ok(persister) => {
+                core_state.set_ring_persister(Box::new(persister));
+                self.ring_wallet_id = Some(storage.wallet_id);
+                Ok(())
+            }
+            Err(e) => {
+                self.start_another_wallet(core_state);
+                Err(e)
+            }
+        }
+    }
+
+    /// Store rings that changed outside a build: a scan that saw one of the wallet's own
+    /// spends, an imported key image, a wallet just loaded. The core stores them itself
+    /// before a build or a relay; this keeps storage current in between. A failure is
+    /// not final, since the core tries again before anything is sent and refuses to send
+    /// if that fails too.
+    fn persist_rings_soon(&self, core_state: &monero_rust::WalletState) {
+        if self.ring_wallet_id.is_none() || !core_state.has_unsaved_rings() {
+            return;
+        }
+        let state = self.core_state.clone();
+        tokio::spawn(async move {
+            let mut state = state.lock().await;
+            if let Err(e) = state.persist_rings().await {
+                log::warn!("[Rings] {e}");
+            }
+        });
     }
 
     async fn listen_to_create_wallet(mut self_addr: Address<Self>) {
@@ -899,7 +1024,10 @@ impl WalletActor {
                             network,
                             outputs: filtered_outputs.clone(),
                             daemon_height: result.daemon_height,
-                            block_hashes: vec![(result.block_height, result.block_hash.clone())],
+                            block_hashes: block_id(result.block_height, &result.block_hash)
+                                .into_iter()
+                                .collect(),
+                            spent_rings: spent_rings_of(std::slice::from_ref(&result)),
                             hydration_seq: scan_hydration_seq,
                         })
                         .await;
@@ -1430,6 +1558,7 @@ impl WalletActor {
                 msg.outputs.into_iter().map(|o| o.into()).collect();
             let _ = self_addr
                 .notify(RestoreOutputs {
+                    request_id: msg.request_id,
                     seed: resolved_seed,
                     network: msg.network,
                     outputs,
@@ -1437,6 +1566,7 @@ impl WalletActor {
                     current_height: msg.current_height,
                     block_hashes_json: msg.block_hashes_json,
                     pending_state_json: msg.pending_state_json,
+                    ring_storage: msg.ring_storage,
                 })
                 .await;
         }
@@ -1497,6 +1627,7 @@ impl WalletActor {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RestoreOutputs {
+    pub(crate) request_id: String,
     pub(crate) seed: String,
     pub(crate) network: String,
     pub(crate) outputs: Vec<monero_rust::WalletOutput>,
@@ -1504,6 +1635,9 @@ pub(crate) struct RestoreOutputs {
     pub(crate) current_height: u64,
     pub(crate) block_hashes_json: Option<String>,
     pub(crate) pending_state_json: Option<String>,
+    /// Where this wallet's ring database is stored and what is stored there. Without it
+    /// the actor holds the wallet for scanning and balances but cannot send from it.
+    pub(crate) ring_storage: Option<RingStorage>,
 }
 
 #[derive(Debug, Clone)]
@@ -1515,20 +1649,22 @@ struct GetPendingStateMsg;
 #[async_trait]
 impl Notifiable<RestoreOutputs> for WalletActor {
     async fn notify(&mut self, msg: RestoreOutputs, _ctx: &Context<Self>) {
+        let request_id = msg.request_id;
         // A *different* wallet is being loaded into the actor, so anything a scan started
         // before now finds belongs to the wallet that was here before it, not to this one.
         //
         // Only when it differs. The send path re-hydrates the actor with the wallet it is
         // already scanning before every transaction, and treating that as a wallet change
         // would throw away the scan's own results each time a user sends.
-        let is_a_different_wallet = self
-            .seed
-            .as_deref()
-            .is_some_and(|held| held != msg.seed.as_str())
-            || self
-                .network
-                .as_deref()
-                .is_some_and(|held| held != msg.network.as_str());
+        //
+        // A wallet stored under another id is a different wallet too, whatever its seed:
+        // its rings are stored somewhere else.
+        let is_a_different_wallet = self.holds_a_different_wallet(&msg.seed, &msg.network)
+            || msg.ring_storage.as_ref().is_some_and(|storage| {
+                self.ring_wallet_id
+                    .as_deref()
+                    .is_some_and(|held| held != storage.wallet_id)
+            });
         if is_a_different_wallet {
             bump_hydration_seq();
         }
@@ -1539,16 +1675,32 @@ impl Notifiable<RestoreOutputs> for WalletActor {
             msg.current_height,
             msg.block_hashes_json.is_some()
         );
+        let shared = self.core_state.clone();
+        let mut core_state = shared.lock().await;
+        if is_a_different_wallet {
+            self.start_another_wallet(&mut core_state);
+        }
         self.seed = Some(Zeroizing::new(msg.seed));
         self.network = Some(msg.network);
-        self.core_state.daemon_height = msg.daemon_height;
-        self.core_state.current_height = msg.current_height;
-        self.core_state.replace_outputs(msg.outputs);
+
+        // The rings first: loading outputs into a state whose stored rings have not been
+        // loaded marks it as one the core must not store rings from.
+        let rings_restored = match msg.ring_storage {
+            Some(storage) => self.restore_rings(&mut core_state, storage),
+            None => Ok(()),
+        };
+        if let Err(e) = &rings_restored {
+            log::error!("[RestoreOutputs] Ring database not restored: {}", e);
+        }
+
+        core_state.daemon_height = msg.daemon_height;
+        core_state.current_height = msg.current_height;
+        core_state.replace_outputs(msg.outputs);
 
         if let Some(json) = msg.block_hashes_json {
             match serde_json::from_str::<monero_rust::BlockHashChain>(&json) {
                 Ok(chain) => {
-                    self.core_state.block_hashes = chain;
+                    core_state.block_hashes = chain;
                     log::info!("[RestoreOutputs] Block hash chain restored");
                 }
                 Err(e) => {
@@ -1569,10 +1721,8 @@ impl Notifiable<RestoreOutputs> for WalletActor {
             match serde_json::from_str::<PendingStateBlob>(&json) {
                 Ok(blob) => {
                     let now = current_time_secs();
-                    self.core_state
-                        .restore_pending_spends(blob.pending_spends, now);
-                    self.core_state
-                        .restore_tracked_transactions(blob.tracked_transactions);
+                    core_state.restore_pending_spends(blob.pending_spends, now);
+                    core_state.restore_tracked_transactions(blob.tracked_transactions);
                     log::info!("[RestoreOutputs] Pending state restored");
                 }
                 Err(e) => {
@@ -1581,6 +1731,42 @@ impl Notifiable<RestoreOutputs> for WalletActor {
                         e
                     );
                 }
+            }
+        }
+
+        self.persist_rings_soon(&core_state);
+        drop(core_state);
+
+        restored_response(request_id, rings_restored).send_signal_to_dart();
+    }
+}
+
+/// The answer to a load: whether the wallet's rings are loaded and stored.
+pub(crate) fn restored_response(
+    request_id: String,
+    rings: Result<(), String>,
+) -> WalletDataRestoredResponse {
+    match rings {
+        Ok(()) => WalletDataRestoredResponse {
+            request_id,
+            success: true,
+            error: None,
+            error_code: None,
+            error_hint: None,
+            error_transient: None,
+        },
+        Err(e) => {
+            log::error!("[RestoreOutputs] Ring database not restored: {}", e);
+            let err = crate::error_codes::ErrorResponse::from_string(&format!(
+                "Ring database not restored: {e}"
+            ));
+            WalletDataRestoredResponse {
+                request_id,
+                success: false,
+                error: Some(err.message),
+                error_code: Some(err.code),
+                error_hint: err.hint,
+                error_transient: Some(err.transient),
             }
         }
     }
@@ -1595,11 +1781,14 @@ impl Notifiable<GetPendingStateMsg> for WalletActor {
             tracked_transactions:
                 &'a std::collections::HashMap<String, monero_rust::TrackedTransaction>,
         }
-        let blob = PendingStateBlob {
-            pending_spends: self.core_state.pending_spends(),
-            tracked_transactions: self.core_state.tracked_transactions(),
+        let json_result = {
+            let core_state = self.core_state.lock().await;
+            serde_json::to_string(&PendingStateBlob {
+                pending_spends: core_state.pending_spends(),
+                tracked_transactions: core_state.tracked_transactions(),
+            })
         };
-        match serde_json::to_string(&blob) {
+        match json_result {
             Ok(json) => {
                 PendingStateResponse {
                     success: true,
@@ -1629,7 +1818,7 @@ impl Notifiable<GetPendingStateMsg> for WalletActor {
 #[async_trait]
 impl Notifiable<GetBlockHashesMsg> for WalletActor {
     async fn notify(&mut self, _msg: GetBlockHashesMsg, _ctx: &Context<Self>) {
-        let json_result = serde_json::to_string(&self.core_state.block_hashes);
+        let json_result = serde_json::to_string(&self.core_state.lock().await.block_hashes);
         match json_result {
             Ok(json) => {
                 BlockHashesResponse {
@@ -1678,7 +1867,7 @@ impl Notifiable<UpdateBalance> for WalletActor {
 #[async_trait]
 impl Notifiable<GetBalanceRequest> for WalletActor {
     async fn notify(&mut self, _msg: GetBalanceRequest, _ctx: &Context<Self>) {
-        let bal = self.core_state.balance();
+        let bal = self.core_state.lock().await.balance();
         BalanceResponse {
             confirmed: bal.confirmed,
             unconfirmed: bal.unconfirmed,
@@ -1704,33 +1893,47 @@ impl Notifiable<StoreOutputs> for WalletActor {
             );
             return;
         }
+        let shared = self.core_state.clone();
+        let mut core_state = shared.lock().await;
+        // A batch for a wallet other than the one held starts that wallet's state. Adding
+        // it to the state in hand would put its outputs, and the rings of its spends,
+        // into the other wallet and into that wallet's ring storage.
+        if self.holds_a_different_wallet(&msg.seed, &msg.network) {
+            self.start_another_wallet(&mut core_state);
+        }
         log::info!(
             "[StoreOutputs] new_outputs={}, daemon_height={}, total_after={}, block_hashes={}",
             msg.outputs.len(),
             msg.daemon_height,
-            self.core_state.outputs().len() + msg.outputs.len(),
+            core_state.outputs().len() + msg.outputs.len(),
             msg.block_hashes.len()
         );
         self.seed = Some(Zeroizing::new(msg.seed));
         self.network = Some(msg.network);
-        self.core_state.daemon_height = msg.daemon_height;
-        self.core_state.add_outputs(msg.outputs);
+        core_state.daemon_height = msg.daemon_height;
+        core_state.add_outputs(msg.outputs);
+        // After the outputs: a spend in the batch can be of an output the batch brought.
+        let (spent_key_images, spent_rings): (Vec<String>, Vec<Vec<u64>>) =
+            msg.spent_rings.into_iter().unzip();
+        core_state.learn_spent_rings(&spent_key_images, &spent_rings);
         for (height, hash) in msg.block_hashes {
-            self.core_state.record_block_hash(height, hash);
+            core_state.record_block_hash(height, hash);
         }
-        self.core_state.block_hashes.compact();
+        core_state.block_hashes.compact();
+        self.persist_rings_soon(&core_state);
     }
 }
 
 #[async_trait]
 impl Notifiable<RecordBlockHashes> for WalletActor {
     async fn notify(&mut self, msg: RecordBlockHashes, _ctx: &Context<Self>) {
+        let mut core_state = self.core_state.lock().await;
         for (height, hash) in msg.block_hashes {
-            self.core_state.record_block_hash(height, hash);
+            core_state.record_block_hash(height, hash);
         }
-        self.core_state.block_hashes.compact();
-        if msg.daemon_height > self.core_state.daemon_height {
-            self.core_state.daemon_height = msg.daemon_height;
+        core_state.block_hashes.compact();
+        if msg.daemon_height > core_state.daemon_height {
+            core_state.daemon_height = msg.daemon_height;
         }
     }
 }
@@ -1740,11 +1943,12 @@ impl Handler<GetWalletData> for WalletActor {
     type Result = WalletData;
 
     async fn handle(&mut self, _msg: GetWalletData, _ctx: &Context<Self>) -> Self::Result {
+        let core_state = self.core_state.lock().await;
         WalletData {
             seed: self.seed.as_deref().map(String::from),
             network: self.network.clone(),
-            outputs: self.core_state.outputs().to_vec(),
-            pending_key_images: self.core_state.pending_key_images(),
+            outputs: core_state.outputs().to_vec(),
+            pending_key_images: core_state.pending_key_images(),
         }
     }
 }
@@ -1752,7 +1956,10 @@ impl Handler<GetWalletData> for WalletActor {
 #[async_trait]
 impl Notifiable<MarkOutputsSpent> for WalletActor {
     async fn notify(&mut self, msg: MarkOutputsSpent, _ctx: &Context<Self>) {
-        self.core_state.mark_spent_by_output_keys(&msg.output_keys);
+        self.core_state
+            .lock()
+            .await
+            .mark_spent_by_output_keys(&msg.output_keys);
     }
 }
 
@@ -1768,31 +1975,20 @@ impl Handler<UpdateOutputKeyImages> for WalletActor {
         // the verification has to happen here because this is where the pairing is
         // decided: each ring signature is checked against the public key of the output
         // it actually lands on - at `offset + n`, not `n` - as monero does.
-        let result = self
-            .core_state
-            .assign_verified_key_images_in_export_order(&msg.import);
+        let mut core_state = self.core_state.lock().await;
+        let result = core_state.assign_verified_key_images_in_export_order(&msg.import);
         match &result {
             Ok(count) => log::info!(
                 "[UpdateOutputKeyImages] assigned {} key images from output {} to {} outputs",
                 count,
                 msg.import.offset,
-                self.core_state.outputs().len()
+                core_state.outputs().len()
             ),
             Err(e) => log::warn!("[UpdateOutputKeyImages] refused the import: {}", e),
         }
+        // An output that just learned its key image may bring a ring with it.
+        self.persist_rings_soon(&core_state);
         result
-    }
-}
-
-#[async_trait]
-impl Handler<GetWalletHeight> for WalletActor {
-    type Result = WalletHeight;
-
-    async fn handle(&mut self, _msg: GetWalletHeight, _ctx: &Context<Self>) -> Self::Result {
-        WalletHeight {
-            current_height: self.core_state.current_height,
-            daemon_height: self.core_state.daemon_height,
-        }
     }
 }
 
@@ -1846,8 +2042,9 @@ impl Notifiable<UpdateMultiWalletScanState> for WalletActor {
         self.multi_wallet_scan_target_height = msg.target_height;
         self.multi_wallet_scan_node_url = msg.node_url;
         self.multi_wallet_scan_wallets = msg.wallets;
-        if msg.target_height > self.core_state.daemon_height {
-            self.core_state.daemon_height = msg.target_height;
+        let mut core_state = self.core_state.lock().await;
+        if msg.target_height > core_state.daemon_height {
+            core_state.daemon_height = msg.target_height;
         }
     }
 }
@@ -2031,7 +2228,7 @@ impl Notifiable<ContinueScan> for WalletActor {
         let accounts_to_scan = self.scan_accounts_to_scan.clone();
         let target_height = self.scan_target_height;
         let mut self_addr = ctx.address();
-        let block_hash_history = self.core_state.get_short_chain_history();
+        let block_hash_history = self.core_state.lock().await.get_short_chain_history();
 
         // For batch scanning, we don't increment by 1 here.
         // The batch result will tell us how many blocks were fetched.
@@ -2154,7 +2351,7 @@ impl Notifiable<ContinueScan> for WalletActor {
                     for result in &batch_results {
                         for (known_height, known_hash) in &block_hash_history {
                             if result.block_height == *known_height
-                                && result.block_hash != *known_hash
+                                && result.block_hash != hex::encode(known_hash)
                             {
                                 reorg_detected = true;
                                 break;
@@ -2229,6 +2426,7 @@ impl Notifiable<ContinueScan> for WalletActor {
                             outputs: processed.outputs_to_store,
                             daemon_height: processed.daemon_height,
                             block_hashes: processed.block_hashes.clone(),
+                            spent_rings: spent_rings_of(&batch_results),
                             hydration_seq: scan_hydration_seq,
                         })
                         .await;
@@ -2345,7 +2543,7 @@ impl Notifiable<ContinueMultiWalletScan> for WalletActor {
         let wallets = self.multi_wallet_scan_wallets.clone();
         let target_height = self.multi_wallet_scan_target_height;
         let mut self_addr = ctx.address();
-        let block_hash_history = self.core_state.get_short_chain_history();
+        let block_hash_history = self.core_state.lock().await.get_short_chain_history();
 
         // Prevent re-entry while batch is in flight
         self.multi_wallet_scan_current_height = self.multi_wallet_scan_target_height;
@@ -2449,7 +2647,7 @@ impl Notifiable<ContinueMultiWalletScan> for WalletActor {
                     for result in &batch_results {
                         for (known_height, known_hash) in &block_hash_history {
                             if result.block_height == *known_height
-                                && result.block_hash != *known_hash
+                                && result.block_hash != hex::encode(known_hash)
                             {
                                 reorg_detected = true;
                                 break;
@@ -2472,12 +2670,14 @@ impl Notifiable<ContinueMultiWalletScan> for WalletActor {
                             .map(|r| monero_rust::BlockScanResult {
                                 block_height: r.block_height,
                                 block_hash: r.block_hash.clone(),
+                                previous_block_hash: r.previous_block_hash.clone(),
                                 block_timestamp: r.block_timestamp,
                                 tx_count: r.tx_count,
                                 outputs: Vec::new(),
                                 daemon_height: r.daemon_height,
                                 spent_key_images: r.spent_key_images.clone(),
                                 spent_key_image_tx_hashes: r.spent_key_image_tx_hashes.clone(),
+                                spent_key_image_rings: r.spent_key_image_rings.clone(),
                             })
                             .collect();
                         // Use first wallet's config for reorg handling
@@ -2514,7 +2714,7 @@ impl Notifiable<ContinueMultiWalletScan> for WalletActor {
                     let mut all_spent_tx_hashes = Vec::new();
                     let mut last_daemon_height = 0u64;
                     for result in &batch_results {
-                        block_hashes.push((result.block_height, result.block_hash.clone()));
+                        block_hashes.extend(block_id(result.block_height, &result.block_hash));
                         all_spent_key_images.extend(result.spent_key_images.iter().cloned());
                         all_spent_tx_hashes
                             .extend(result.spent_key_image_tx_hashes.iter().cloned());
@@ -2639,8 +2839,9 @@ impl Notifiable<ContinueMultiWalletScan> for WalletActor {
 #[async_trait]
 impl Notifiable<SetDaemonHeight> for WalletActor {
     async fn notify(&mut self, msg: SetDaemonHeight, _ctx: &Context<Self>) {
-        if msg.height > self.core_state.daemon_height {
-            self.core_state.daemon_height = msg.height;
+        let mut core_state = self.core_state.lock().await;
+        if msg.height > core_state.daemon_height {
+            core_state.daemon_height = msg.height;
         }
     }
 }
@@ -2648,20 +2849,18 @@ impl Notifiable<SetDaemonHeight> for WalletActor {
 #[async_trait]
 impl Notifiable<UpdateSpentStatus> for WalletActor {
     async fn notify(&mut self, msg: UpdateSpentStatus, _ctx: &Context<Self>) {
+        let mut core_state = self.core_state.lock().await;
         // Confirm any pending spends that are now on-chain
         let mut confirmed_tx_ids: HashSet<String> = HashSet::new();
         for ki in &msg.key_images {
-            if let Some(ps) = self.core_state.pending_spends().get(ki).cloned() {
+            if let Some(ps) = core_state.pending_spends().get(ki).cloned() {
                 confirmed_tx_ids.insert(ps.tx_id.clone());
             }
-            self.core_state.confirm_pending_spend(ki, msg.height);
+            core_state.confirm_pending_spend(ki, msg.height);
         }
 
-        let (updated_count, conflicts) = self.core_state.mark_spent_detecting_conflicts(
-            &msg.key_images,
-            &msg.tx_hashes,
-            msg.height,
-        );
+        let (updated_count, conflicts) =
+            core_state.mark_spent_detecting_conflicts(&msg.key_images, &msg.tx_hashes, msg.height);
 
         if !conflicts.is_empty() {
             DoubleSpendDetectedResponse {
@@ -2679,9 +2878,9 @@ impl Notifiable<UpdateSpentStatus> for WalletActor {
 
         // Check if any tracked transaction is now fully confirmed
         for tx_id in &confirmed_tx_ids {
-            let all_confirmed = self.core_state.pending_spends_for_tx(tx_id).is_empty();
+            let all_confirmed = core_state.pending_spends_for_tx(tx_id).is_empty();
             if all_confirmed {
-                if let Some(new_status) = self.core_state.advance_tx_status(
+                if let Some(new_status) = core_state.advance_tx_status(
                     tx_id,
                     monero_rust::TxStatus::Confirmed { height: msg.height },
                 ) {
@@ -2700,7 +2899,7 @@ impl Notifiable<UpdateSpentStatus> for WalletActor {
         }
 
         if updated_count > 0 || !confirmed_tx_ids.is_empty() {
-            let balance = self.core_state.balance();
+            let balance = core_state.balance();
 
             BalanceResponse {
                 confirmed: balance.confirmed,
@@ -2720,7 +2919,11 @@ impl Notifiable<UpdateSpentStatus> for WalletActor {
 #[async_trait]
 impl Notifiable<CheckMempoolConflicts> for WalletActor {
     async fn notify(&mut self, msg: CheckMempoolConflicts, _ctx: &Context<Self>) {
-        let conflicts = self.core_state.check_spent_conflicts(&msg.key_images);
+        let conflicts = self
+            .core_state
+            .lock()
+            .await
+            .check_spent_conflicts(&msg.key_images);
         if !conflicts.is_empty() {
             DoubleSpendDetectedResponse {
                 conflicts: conflicts
@@ -2753,9 +2956,11 @@ impl Notifiable<HandleReorg> for WalletActor {
             );
             return;
         }
+        let shared = self.core_state.clone();
+        let mut core_state = shared.lock().await;
         let outcome = monero_rust::process_batch_with_reorg_detection(
             &msg.batch_results,
-            &mut self.core_state,
+            &mut core_state,
             msg.accounts_to_scan.as_deref(),
             msg.target_height,
             msg.batch_start_height,
@@ -2795,26 +3000,31 @@ impl Notifiable<HandleReorg> for WalletActor {
                     info.split_height,
                 );
 
-                self.core_state.add_outputs(processed.outputs_to_store);
+                core_state.add_outputs(processed.outputs_to_store);
+                let (spent_key_images, spent_rings): (Vec<String>, Vec<Vec<u64>>) =
+                    spent_rings_of(&new_blocks).into_iter().unzip();
+                core_state.learn_spent_rings(&spent_key_images, &spent_rings);
                 for (h, hash) in &processed.block_hashes {
-                    self.core_state.record_block_hash(*h, hash.clone());
+                    core_state.record_block_hash(*h, *hash);
                 }
-                self.core_state.block_hashes.compact();
+                core_state.block_hashes.compact();
                 if !processed.spent_key_images.is_empty() {
-                    self.core_state.mark_spent_detecting_conflicts(
+                    core_state.mark_spent_detecting_conflicts(
                         &processed.spent_key_images,
                         &processed.spent_key_image_tx_hashes,
                         processed.batch_end_height,
                     );
                 }
 
-                let balance = self.core_state.balance();
+                let balance = core_state.balance();
                 BalanceResponse {
                     confirmed: balance.confirmed,
                     unconfirmed: balance.unconfirmed,
                     pending_spend: balance.pending_spend,
                 }
                 .send_signal_to_dart();
+                self.persist_rings_soon(&core_state);
+                drop(core_state);
 
                 // Continue scanning from where the batch left off
                 let mut self_addr = ctx.address();
@@ -2839,11 +3049,14 @@ impl Notifiable<HandleReorg> for WalletActor {
             }
             Ok(monero_rust::ScanBatchOutcome::Normal(_)) => {
                 // False alarm; hash comparison in spawn_local was wrong.
-                // Continue scanning normally.
+                // Continue scanning normally. The core has learned the batch's rings.
+                self.persist_rings_soon(&core_state);
+                drop(core_state);
                 let mut self_addr = ctx.address();
                 let _ = self_addr.notify(ContinueScan).await;
             }
             Err(e) => {
+                drop(core_state);
                 log::error!("[HandleReorg] Error: {}", e);
                 let mut self_addr = ctx.address();
                 let _ = self_addr.notify(StopScan).await;
@@ -2870,13 +3083,13 @@ impl Notifiable<AddPendingSpends> for WalletActor {
             })
             .collect();
 
-        self.core_state.add_pending_spends(&msg.tx_id, spends);
+        let mut core_state = self.core_state.lock().await;
+        core_state.add_pending_spends(&msg.tx_id, spends);
 
         // Advance tracked tx to Broadcast status
-        self.core_state
-            .advance_tx_status(&msg.tx_id, monero_rust::TxStatus::Broadcast);
+        core_state.advance_tx_status(&msg.tx_id, monero_rust::TxStatus::Broadcast);
 
-        let balance = self.core_state.balance();
+        let balance = core_state.balance();
         BalanceResponse {
             confirmed: balance.confirmed,
             unconfirmed: balance.unconfirmed,
@@ -2900,6 +3113,8 @@ impl Notifiable<TrackTransaction> for WalletActor {
         let change_outputs: Vec<monero_rust::ChangeOutputRef> = msg.change_outputs;
 
         self.core_state
+            .lock()
+            .await
             .track_transaction(monero_rust::TrackedTransaction {
                 tx_id: msg.tx_id.clone(),
                 status: monero_rust::TxStatus::Created,
@@ -2926,13 +3141,13 @@ impl Notifiable<AddMempoolPendingSpends> for WalletActor {
         // for any key images that match our outputs and aren't already pending/spent
         let now = current_time_secs();
         let mut added = false;
+        let mut core_state = self.core_state.lock().await;
         for ki in &msg.key_images {
-            if self.core_state.is_pending_spent(ki) {
+            if core_state.is_pending_spent(ki) {
                 continue;
             }
             // Check if this key image belongs to one of our outputs
-            if let Some(output) = self
-                .core_state
+            if let Some(output) = core_state
                 .outputs()
                 .iter()
                 .find(|o| &o.key_image == ki && !o.spent)
@@ -2945,13 +3160,13 @@ impl Notifiable<AddMempoolPendingSpends> for WalletActor {
                     amount: output.amount,
                     created_at_secs: now,
                 };
-                self.core_state.add_pending_spends(&tx_id, vec![spend]);
+                core_state.add_pending_spends(&tx_id, vec![spend]);
                 added = true;
             }
         }
 
         if added {
-            let balance = self.core_state.balance();
+            let balance = core_state.balance();
             BalanceResponse {
                 confirmed: balance.confirmed,
                 unconfirmed: balance.unconfirmed,
@@ -2997,7 +3212,11 @@ impl WalletActor {
             );
 
             match result {
-                Ok(imported) => {
+                Ok(mut imported) => {
+                    // The keys file wipes its secrets on drop, so its fields cannot be
+                    // moved out; take the two strings and leave the rest to be wiped.
+                    let seed_language = imported.seed_language.take();
+                    let mnemonic = imported.mnemonic.take();
                     let network = match imported.nettype {
                         0 => "mainnet",
                         1 => "testnet",
@@ -3018,8 +3237,8 @@ impl WalletActor {
                         creation_timestamp: imported.creation_timestamp,
                         watch_only: imported.watch_only,
                         network: Some(network.to_string()),
-                        seed_language: imported.seed_language,
-                        mnemonic: imported.mnemonic,
+                        seed_language,
+                        mnemonic,
                     }
                     .send_signal_to_dart();
                 }
@@ -3136,7 +3355,7 @@ impl WalletActor {
 #[async_trait]
 impl Notifiable<FreezeOutputRequest> for WalletActor {
     async fn notify(&mut self, msg: FreezeOutputRequest, _ctx: &Context<Self>) {
-        let success = self.core_state.freeze_output(&msg.key_image);
+        let success = self.core_state.lock().await.freeze_output(&msg.key_image);
         FreezeThawResponse {
             success,
             key_image: msg.key_image,
@@ -3149,7 +3368,7 @@ impl Notifiable<FreezeOutputRequest> for WalletActor {
 #[async_trait]
 impl Notifiable<ThawOutputRequest> for WalletActor {
     async fn notify(&mut self, msg: ThawOutputRequest, _ctx: &Context<Self>) {
-        let success = self.core_state.thaw_output(&msg.key_image);
+        let success = self.core_state.lock().await.thaw_output(&msg.key_image);
         FreezeThawResponse {
             success,
             key_image: msg.key_image,
