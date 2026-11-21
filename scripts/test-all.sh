@@ -16,7 +16,7 @@ record_failure() {
 }
 
 step "monero-rust dependency is checked out"
-if [ ! -f "$ROOT/../monero-rust/rust/monero-rust/Cargo.toml" ]; then
+if [ ! -f "$ROOT/../monero-rust/Cargo.toml" ]; then
     echo "The adjacent monero-rust checkout is missing." >&2
     record_failure "monero-rust dependency missing"
 else
