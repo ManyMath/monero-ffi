@@ -502,6 +502,13 @@ impl Notifiable<BuildTransaction> for TxBuilderActor {
             // answered: inputs are chosen from the outputs it holds now, and
             // the core records and stores their rings in it.
             let mut state = wallet_state.lock().await;
+            // Nothing is built on rings Dart does not hold: a load can leave them to be
+            // stored again, and so can a scan.
+            if let Err(e) = state.store_rings().await {
+                tx_error_response(format!("Transaction building failed: {}", e))
+                    .send_signal_to_dart();
+                return;
+            }
             let wallet_data = wallet_snapshot(&state);
             let stored_daemon_height = state.daemon_height;
             let daemon_height = match fresh_daemon_height {
@@ -810,6 +817,11 @@ impl Notifiable<SweepAll> for TxBuilderActor {
 
             // As for a send: the state is this build's until it has answered.
             let mut state = wallet_state.lock().await;
+            if let Err(e) = state.store_rings().await {
+                tx_error_response(format!("Transaction building failed: {}", e))
+                    .send_signal_to_dart();
+                return;
+            }
             let wallet_data = wallet_snapshot(&state);
             let stored_daemon_height = state.daemon_height;
             let daemon_height = match fresh_daemon_height {
@@ -910,13 +922,18 @@ impl Notifiable<BroadcastTransaction> for TxBuilderActor {
             let relayed = match &wallet_state {
                 Some(wallet_state) => {
                     let mut state = wallet_state.lock().await;
-                    crate::core_rpc::broadcast_transaction(
-                        &msg.node_url,
-                        &msg.tx_blob,
-                        &mut state,
-                        do_not_relay,
-                    )
-                    .await
+                    match state.store_rings().await {
+                        Ok(()) => {
+                            crate::core_rpc::broadcast_transaction(
+                                &msg.node_url,
+                                &msg.tx_blob,
+                                &mut state,
+                                do_not_relay,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 None => Err("Wallet actor not initialized".to_string()),
             };
@@ -1009,6 +1026,21 @@ impl Notifiable<CreateUnsignedTx> for TxBuilderActor {
 
                 // As for a send: the state is this build's until it has answered.
                 let mut state = wallet_state.lock().await;
+                if let Err(e) = state.store_rings().await {
+                    let err = ErrorResponse::from_string(&e);
+                    UnsignedTransactionCreatedResponse {
+                        success: false,
+                        error: Some(e),
+                        error_code: Some(err.code),
+                        error_hint: err.hint,
+                        error_transient: Some(err.transient),
+                        unsigned_tx_hex: None,
+                        fee: 0,
+                        recipients: vec![],
+                    }
+                    .send_signal_to_dart();
+                    return;
+                }
                 let wallet_data = wallet_snapshot(&state);
                 let daemon_height = state.daemon_height;
                 let fresh_daemon_height = match queried_daemon_height {

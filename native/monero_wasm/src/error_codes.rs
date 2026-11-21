@@ -186,6 +186,34 @@ impl ErrorResponse {
                 )
                 .transient();
         }
+        // A wallet with nothing stored yet is not an error: it is loaded without a blob
+        // and starts empty. These are the loads that named something stored and could
+        // not use it, and the hints say which.
+        if lower.contains("stored ring database could not be opened") {
+            return Self::new(ERR_RING_STORAGE, message).with_hint(
+                "Rings are stored for this wallet but did not open with RingStorage.key_hex. \
+                 Hand back StoreRingDatabaseUpdate.encrypted_data unchanged, with the key \
+                 DeriveEncryptionKeyRequest.for_encrypted_data gives for it and the wallet's \
+                 password. Leave encrypted_data out only for a wallet that has never stored \
+                 rings",
+            );
+        }
+        if lower.contains("ring storage key")
+            || lower.contains("ring storage salt")
+            || lower.contains("ring storage needs")
+        {
+            return Self::new(ERR_RING_STORAGE, message).with_hint(
+                "RingStorage needs a wallet_id, and key_hex and salt_hex as \
+                 EncryptionKeyDerivedResponse returned them",
+            );
+        }
+        if lower.contains("stored ring database holds") {
+            return Self::new(ERR_RING_STORAGE, message).with_hint(
+                "The rings stored for this wallet disagree with the rings already held for \
+                 it, and neither can be dropped safely. Hand back the blob this wallet's \
+                 last StoreRingDatabaseUpdate carried",
+            );
+        }
         if lower.contains("no ring persister")
             || lower.contains("its ring database was not")
             || lower.contains("ring database not restored")
@@ -391,7 +419,6 @@ mod tests {
              them; call WalletState::set_ring_persister first",
             "Transaction building failed: This wallet state was loaded from storage but its \
              ring database was not: call restore_ring_database first",
-            "Ring database not restored: The stored ring database could not be read: EOF",
         ] {
             let error = ErrorResponse::from_string(message);
             assert_eq!(error.code, ERR_RING_STORAGE, "{message}");
@@ -404,6 +431,40 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// A load that named stored rings and could not use them says what was wrong with
+    /// what it was given: the blob, the key, or the two together.
+    #[test]
+    fn classifies_why_stored_rings_were_not_loaded() {
+        let unopened = ErrorResponse::from_string(
+            "Ring database not restored: The stored ring database could not be opened with \
+             the key given: it was sealed under another key, or it is damaged",
+        );
+        assert_eq!(unopened.code, ERR_RING_STORAGE);
+        assert!(!unopened.transient);
+        let hint = unopened.hint.expect("a hint");
+        assert!(hint.contains("for_encrypted_data"), "{hint}");
+        assert!(hint.contains("never stored"), "{hint}");
+
+        let bad_key = ErrorResponse::from_string(
+            "Ring database not restored: Ring storage key must be 32 bytes hex-encoded",
+        );
+        assert_eq!(bad_key.code, ERR_RING_STORAGE);
+        assert!(bad_key.hint.expect("a hint").contains("key_hex"));
+
+        let conflict = ErrorResponse::from_string(
+            "Ring database not restored: Stored ring database holds a different ring for key \
+             image ab",
+        );
+        assert_eq!(conflict.code, ERR_RING_STORAGE);
+        assert!(conflict.hint.expect("a hint").contains("disagree"));
+
+        let not_stored = ErrorResponse::from_string(
+            "Ring database not restored: Failed to persist the ring database: quota exceeded",
+        );
+        assert_eq!(not_stored.code, ERR_RING_STORAGE);
+        assert!(not_stored.transient, "storing again is worth another try");
     }
 
     #[test]

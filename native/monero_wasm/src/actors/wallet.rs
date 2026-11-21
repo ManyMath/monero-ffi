@@ -279,13 +279,91 @@ enum ScanType {
 /// build runs in a task of its own and holds the lock for as long as it takes, so the
 /// state cannot change under it and two builds cannot choose rings for the same output
 /// at once; the actor's handlers wait their turn.
-pub(crate) type SharedWalletState = std::sync::Arc<::tokio::sync::Mutex<monero_rust::WalletState>>;
+pub(crate) type SharedWalletState = std::sync::Arc<::tokio::sync::Mutex<WalletCore>>;
+
+/// What the lock holds: the core state of the wallet in hand and the storage of its
+/// rings. It stands in for the core state wherever one is read or changed.
+pub(crate) struct WalletCore {
+    state: monero_rust::WalletState,
+    /// The ring storage of the wallet held, once a `RestoreWalletDataRequest` has named
+    /// one: a copy of the persister set on `state`. It opens the blob a later load hands
+    /// back, and stores the rings when the core sees nothing changed that needs storing.
+    ring_store: Option<crate::ring_storage::SignalRingPersister>,
+    /// What Dart holds is not the ring database held here, sealed under the current key:
+    /// a load handed back an older blob than the rings held, or changed the key. The core
+    /// cannot tell, since its own rings did not change, so this is checked before every
+    /// build and relay, which wait for the rings to be stored again.
+    rings_behind_in_storage: bool,
+    /// The ring storage in use before a load changed the key, until the rings have been
+    /// stored under the new one. If that write fails the change is given up, so that no
+    /// later write seals the rings under a key Dart did not end up keeping.
+    ring_store_before_key_change: Option<crate::ring_storage::SignalRingPersister>,
+}
+
+impl WalletCore {
+    fn new() -> Self {
+        Self {
+            state: monero_rust::WalletState::new(),
+            ring_store: None,
+            rings_behind_in_storage: false,
+            ring_store_before_key_change: None,
+        }
+    }
+
+    /// Bring ring storage up to date: store the rings again if what Dart holds is behind
+    /// them, then whatever the core has recorded and not yet stored. A build or a relay
+    /// calls this first and does not go on if it fails.
+    pub(crate) async fn store_rings(&mut self) -> Result<(), String> {
+        use monero_rust::RingPersister;
+
+        if self.rings_behind_in_storage {
+            let mut store = self.ring_store.clone().ok_or_else(|| {
+                "The ring database has changes and no ring persister to store them".to_string()
+            })?;
+            store
+                .persist(self.state.ring_database())
+                .await
+                .map_err(|e| format!("Failed to persist the ring database: {e}"))?;
+            self.rings_behind_in_storage = false;
+            self.ring_store_before_key_change = None;
+        }
+        self.state.persist_rings().await
+    }
+
+    /// Go back to the key in use before a load changed it, after the write under the new
+    /// key failed. The rings stay marked to be stored: that write may have happened all
+    /// the same, and the next one puts the stored blob back under this key.
+    fn give_up_key_change(&mut self) {
+        if let Some(previous) = self.ring_store_before_key_change.take() {
+            self.state.set_ring_persister(Box::new(previous.clone()));
+            self.ring_store = Some(previous);
+            self.rings_behind_in_storage = true;
+        }
+    }
+
+    /// Whether `store_rings` has anything to store and somewhere to store it.
+    fn has_rings_to_store(&self) -> bool {
+        self.ring_store.is_some()
+            && (self.rings_behind_in_storage || self.state.has_unsaved_rings())
+    }
+}
+
+impl std::ops::Deref for WalletCore {
+    type Target = monero_rust::WalletState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for WalletCore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
 
 pub struct WalletActor {
     core_state: SharedWalletState,
-    /// The stored wallet the ring persister set on `core_state` writes to, once a
-    /// `RestoreWalletDataRequest` has named one.
-    ring_wallet_id: Option<String>,
     /// Where the ring persister sends its store requests: Dart, except in tests.
     ring_outbox: crate::ring_storage::RingOutbox,
     address: String,
@@ -375,10 +453,7 @@ impl WalletActor {
         _owned_tasks.spawn(Self::listen_to_export_keys_file());
 
         WalletActor {
-            core_state: std::sync::Arc::new(::tokio::sync::Mutex::new(
-                monero_rust::WalletState::new(),
-            )),
-            ring_wallet_id: None,
+            core_state: std::sync::Arc::new(::tokio::sync::Mutex::new(WalletCore::new())),
             ring_outbox: crate::ring_storage::dart_outbox(),
             address: String::new(),
             seed: None,
@@ -416,61 +491,112 @@ impl WalletActor {
     /// Start over for another wallet. The state belongs to one wallet: its ring database
     /// and the persister that stores it must not carry over to the next, or one wallet's
     /// rings end up in another's storage.
-    fn start_another_wallet(&mut self, core_state: &mut monero_rust::WalletState) {
-        *core_state = monero_rust::WalletState::new();
-        self.ring_wallet_id = None;
+    fn start_another_wallet(&mut self, core_state: &mut WalletCore) {
+        *core_state = WalletCore::new();
     }
 
     /// Load the wallet's stored ring database and set where changes to it are stored.
     ///
-    /// The stored database is merged into the rings already held, which is what makes
-    /// hydrating the same wallet again safe: neither copy replaces the other. If the two
-    /// disagree, the stored one cannot be read or the storage key is unusable, the state
-    /// is left with no rings loaded and no persister, and the core refuses to build or
-    /// relay from it.
+    /// The stored blob is opened with the key given and merged into the rings already
+    /// held, which is what makes hydrating the same wallet again safe: a load never
+    /// replaces the rings held with the blob's. If the merge leaves more than the blob
+    /// held, or the key has changed, the rings are marked to be stored again.
+    ///
+    /// If the blob does not open, the two disagree or the key is unusable, the state is
+    /// left with no rings loaded and no persister, and the core refuses to build or relay
+    /// from it.
     fn restore_rings(
         &mut self,
-        core_state: &mut monero_rust::WalletState,
+        core_state: &mut WalletCore,
         storage: RingStorage,
     ) -> Result<(), String> {
-        let restored = crate::ring_storage::SignalRingPersister::new(
+        let restored = self.merge_stored_rings(core_state, storage);
+        if restored.is_err() {
+            self.start_another_wallet(core_state);
+        }
+        restored
+    }
+
+    fn merge_stored_rings(
+        &mut self,
+        core_state: &mut WalletCore,
+        storage: RingStorage,
+    ) -> Result<(), String> {
+        let mut store = crate::ring_storage::SignalRingPersister::new(
             &storage.wallet_id,
             &storage.key_hex,
             &storage.salt_hex,
             self.ring_outbox.clone(),
-        )
-        .and_then(|persister| {
-            let stored =
-                crate::ring_storage::stored_ring_database(storage.ring_database_json.as_deref())?;
-            core_state.restore_ring_database(stored)?;
-            Ok(persister)
-        });
-        match restored {
-            Ok(persister) => {
-                core_state.set_ring_persister(Box::new(persister));
-                self.ring_wallet_id = Some(storage.wallet_id);
-                Ok(())
+        )?;
+        // The storage of this same wallet from an earlier load. Another wallet's was
+        // dropped with its state before this.
+        let held = core_state.ring_store.clone();
+        let mut key_changed = false;
+
+        let behind = match storage.encrypted_data.as_deref() {
+            // Nothing has been stored for this wallet yet. A wallet not held so far starts
+            // from an empty database; one that is held keeps its rings, and they are
+            // stored if there are any.
+            None => {
+                if held.is_none() {
+                    core_state
+                        .state
+                        .restore_ring_database(monero_rust::RingDatabase::default())?;
+                }
+                !core_state.state.ring_database().is_empty()
             }
-            Err(e) => {
-                self.start_another_wallet(core_state);
-                Err(e)
-            }
+            Some(blob) => match store.open(blob) {
+                // Merged, never swapped in. Rings held that the blob lacks mean Dart
+                // handed back an older blob than the newest, or another writer replaced
+                // it; either way what it holds is behind.
+                Ok(stored) => {
+                    core_state.state.restore_ring_database(stored.clone())?;
+                    core_state.state.ring_database() != &stored
+                }
+                // It does not open with this key, but it is a blob this process sealed
+                // or loaded for the wallet, under the key in use until now: its contents
+                // are rings already held. The key has changed, and the rings are stored
+                // again under the new one.
+                Err(_) if held.as_ref().is_some_and(|held| held.knows(blob)) => {
+                    key_changed = true;
+                    true
+                }
+                Err(e) => return Err(e),
+            },
+        };
+
+        if let Some(held) = &held {
+            store.continue_from(held);
         }
+        if let Some(blob) = &storage.encrypted_data {
+            store.remember(blob);
+        }
+        core_state.state.set_ring_persister(Box::new(store.clone()));
+        core_state.ring_store = Some(store);
+        core_state.rings_behind_in_storage = behind;
+        // The key to go back to is the one the stored blob is sealed under. A change
+        // still waiting for its write keeps the one it started from; a load whose blob
+        // opens with the key it gave has nothing to go back to.
+        if !key_changed {
+            core_state.ring_store_before_key_change = None;
+        } else if core_state.ring_store_before_key_change.is_none() {
+            core_state.ring_store_before_key_change = held;
+        }
+        Ok(())
     }
 
     /// Store rings that changed outside a build: a scan that saw one of the wallet's own
-    /// spends, an imported key image, a wallet just loaded. The core stores them itself
-    /// before a build or a relay; this keeps storage current in between. A failure is
-    /// not final, since the core tries again before anything is sent and refuses to send
-    /// if that fails too.
-    fn persist_rings_soon(&self, core_state: &monero_rust::WalletState) {
-        if self.ring_wallet_id.is_none() || !core_state.has_unsaved_rings() {
+    /// spends, an imported key image. The rings are stored again before a build or a
+    /// relay in any case; this keeps storage current in between. A failure is not final,
+    /// since the build or relay tries again and refuses to send if that fails too.
+    fn persist_rings_soon(&self, core_state: &WalletCore) {
+        if !core_state.has_rings_to_store() {
             return;
         }
         let state = self.core_state.clone();
         tokio::spawn(async move {
             let mut state = state.lock().await;
-            if let Err(e) = state.persist_rings().await {
+            if let Err(e) = state.store_rings().await {
                 log::warn!("[Rings] {e}");
             }
         });
@@ -1665,6 +1791,9 @@ struct GetPendingStateMsg;
 impl Notifiable<RestoreOutputs> for WalletActor {
     async fn notify(&mut self, msg: RestoreOutputs, _ctx: &Context<Self>) {
         let request_id = msg.request_id;
+        let shared = self.core_state.clone();
+        let mut core_state = shared.lock().await;
+
         // A *different* wallet is being loaded into the actor, so anything a scan started
         // before now finds belongs to the wallet that was here before it, not to this one.
         //
@@ -1676,9 +1805,10 @@ impl Notifiable<RestoreOutputs> for WalletActor {
         // its rings are stored somewhere else.
         let is_a_different_wallet = self.holds_a_different_wallet(&msg.seed, &msg.network)
             || msg.ring_storage.as_ref().is_some_and(|storage| {
-                self.ring_wallet_id
-                    .as_deref()
-                    .is_some_and(|held| held != storage.wallet_id)
+                core_state
+                    .ring_store
+                    .as_ref()
+                    .is_some_and(|held| held.wallet_id() != storage.wallet_id)
             });
         if is_a_different_wallet {
             bump_hydration_seq();
@@ -1690,8 +1820,6 @@ impl Notifiable<RestoreOutputs> for WalletActor {
             msg.current_height,
             msg.block_hashes_json.is_some()
         );
-        let shared = self.core_state.clone();
-        let mut core_state = shared.lock().await;
         if is_a_different_wallet {
             self.start_another_wallet(&mut core_state);
         }
@@ -1704,10 +1832,6 @@ impl Notifiable<RestoreOutputs> for WalletActor {
             Some(storage) => self.restore_rings(&mut core_state, storage),
             None => Ok(()),
         };
-        if let Err(e) = &rings_restored {
-            log::error!("[RestoreOutputs] Ring database not restored: {}", e);
-        }
-
         core_state.daemon_height = msg.daemon_height;
         core_state.current_height = msg.current_height;
         core_state.replace_outputs(msg.outputs);
@@ -1749,10 +1873,28 @@ impl Notifiable<RestoreOutputs> for WalletActor {
             }
         }
 
-        self.persist_rings_soon(&core_state);
+        let rings_to_store = core_state.has_rings_to_store();
         drop(core_state);
 
-        restored_response(request_id, rings_restored).send_signal_to_dart();
+        // The answer waits for the rings to be stored when the load left something to
+        // store: a change of key, rings the blob handed over did not have. Dart can then
+        // take a success to mean its blob is the rings held, under the key it gave.
+        match rings_restored {
+            Ok(()) if rings_to_store => {
+                tokio::spawn(async move {
+                    let stored = {
+                        let mut core_state = shared.lock().await;
+                        let stored = core_state.store_rings().await;
+                        if stored.is_err() {
+                            core_state.give_up_key_change();
+                        }
+                        stored
+                    };
+                    restored_response(request_id, stored).send_signal_to_dart();
+                });
+            }
+            restored => restored_response(request_id, restored).send_signal_to_dart(),
+        }
     }
 }
 

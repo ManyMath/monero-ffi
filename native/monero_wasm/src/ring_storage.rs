@@ -8,18 +8,36 @@
 //!
 //! This crate does not own storage. Wallet data is stored by the Dart side: it asks the
 //! storage actor to encrypt a blob under the wallet's key and writes the ciphertext
-//! itself. Rings take the same path, started from this side:
+//! itself. Rings take the same path, started from this side, and Dart only ever holds
+//! the ciphertext:
 //!
-//! 1. `RestoreWalletDataRequest.ring_storage` names the wallet the rings belong to,
-//!    carries the derived key and salt its wallet data is encrypted with, and the ring
-//!    database stored for it, if any.
+//! 1. `RestoreWalletDataRequest.ring_storage` names the wallet the rings belong to and
+//!    carries a derived key with its salt and the blob stored for the wallet, if any.
+//!    The blob is opened here with that key and merged into the rings already held.
 //! 2. When the database changes, [`SignalRingPersister`] encrypts it with that key, the
 //!    way wallet data is encrypted, and sends `StoreRingDatabaseUpdate`.
-//! 3. Dart writes the ciphertext under that wallet's key in its storage and answers with
-//!    `RingDatabaseStoredRequest` once the write has completed.
+//! 3. Dart writes the blob under that wallet's key in its storage, keeps it to hand back
+//!    at the next load, and answers with `RingDatabaseStoredRequest` once the write has
+//!    completed.
 //!
 //! `persist` returns `Ok` only on that answer. A refusal, a missing answer or an answer
 //! for another write is an error, and the core then refuses the build or the relay.
+//!
+//! # The key
+//!
+//! A blob opens only with the key it was sealed under, and that key's salt is part of
+//! the blob. The key Dart caches for saving wallet data is derived with a new salt each
+//! time, so it does not open a blob written in an earlier session. At unlock Dart
+//! therefore asks for the key of the stored blob itself: `DeriveEncryptionKeyRequest`
+//! with `for_encrypted_data` derives the key from the password and the blob's own salt,
+//! and answers only if it opens the blob.
+//!
+//! The key can change while a wallet is held, after a change of password for one. The
+//! blob Dart then hands back is sealed under the previous key and does not open with the
+//! new one, but if it is a blob this process itself sealed or loaded, its contents are
+//! rings already held. They are stored again under the new key before anything is sent,
+//! and if that write fails the previous key stays in use. A blob that neither opens nor
+//! is known is refused.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,31 +133,33 @@ pub(crate) fn confirm_stored(request_id: &str, outcome: StoreOutcome) -> bool {
     }
 }
 
-/// The ring database a wallet had stored, as Dart hands it over after decrypting it.
-/// A wallet with nothing stored yet starts from an empty one.
-pub(crate) fn stored_ring_database(json: Option<&str>) -> Result<RingDatabase, String> {
-    match json {
-        None => Ok(RingDatabase::default()),
-        Some(json) => serde_json::from_str(json)
-            .map_err(|e| format!("The stored ring database could not be read: {e}")),
-    }
-}
-
-/// Stores the ring database through Dart, encrypted as the wallet's data is.
+/// Stores the ring database through Dart, encrypted as the wallet's data is, and opens
+/// what was stored.
 ///
 /// Holds only the wallet's storage identity and key; the storage call itself is the
-/// signal sent from `persist`.
+/// signal sent from `persist`. Clones share the record of the blobs it has handled.
+#[derive(Clone)]
 pub(crate) struct SignalRingPersister {
     wallet_id: String,
     key: Zeroizing<[u8; 32]>,
     salt: [u8; 16],
     outbox: RingOutbox,
     timeout: Duration,
+    /// The newest blobs this process sealed from the rings it holds or opened and merged
+    /// into them: whichever of these Dart holds, its contents are rings already here. A
+    /// blob counts from the moment it is sent, not from Dart's answer, because a write
+    /// whose answer never came may still have happened.
+    known_blobs: Arc<Mutex<Vec<String>>>,
 }
 
+/// How many blobs are remembered. The one Dart holds is the last one confirmed or one
+/// sent since and not answered, so a few are enough.
+const KNOWN_BLOBS: usize = 4;
+
 impl SignalRingPersister {
-    /// `key_hex` and `salt_hex` are the derived key and salt the wallet's data is
-    /// encrypted with, as `EncryptionKeyDerivedResponse` returned them.
+    /// `key_hex` and `salt_hex` are a derived key and its salt, as
+    /// `EncryptionKeyDerivedResponse` returned them: the key the stored blob is sealed
+    /// under, if there is one.
     pub(crate) fn new(
         wallet_id: &str,
         key_hex: &str,
@@ -167,7 +187,66 @@ impl SignalRingPersister {
             salt,
             outbox,
             timeout: STORE_TIMEOUT,
+            known_blobs: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    pub(crate) fn wallet_id(&self) -> &str {
+        &self.wallet_id
+    }
+
+    /// Open a stored blob: `StoreRingDatabaseUpdate.encrypted_data` as Dart kept it.
+    ///
+    /// Fails if it was sealed under another key or salt, was damaged, or does not hold a
+    /// ring database. The messages share their opening words, which the error
+    /// classification relies on.
+    pub(crate) fn open(&self, encrypted_data: &str) -> Result<RingDatabase, String> {
+        let not_ours = || {
+            "The stored ring database could not be opened: it is not an encrypted ring database"
+                .to_string()
+        };
+        let sealed =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encrypted_data)
+                .map_err(|_| not_ours())?;
+        let plaintext = Zeroizing::new(
+            monero_rust::encryption::decrypt_with_key(&sealed, &self.key, &self.salt).map_err(
+                |e| match e {
+                    monero_rust::EncryptionError::InvalidData => not_ours(),
+                    _ => "The stored ring database could not be opened with the key given: it \
+                          was sealed under another key, or it is damaged"
+                        .to_string(),
+                },
+            )?,
+        );
+        serde_json::from_slice(&plaintext).map_err(|_| not_ours())
+    }
+
+    /// Whether `blob` is one this process sealed or loaded for the wallet, so that its
+    /// contents are rings already held.
+    pub(crate) fn knows(&self, blob: &str) -> bool {
+        self.known_blobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|known| known == blob)
+    }
+
+    /// Record a blob whose contents are held: one just sealed, or one just merged in.
+    pub(crate) fn remember(&self, blob: &str) {
+        let mut known = self
+            .known_blobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        known.retain(|other| other != blob);
+        known.push(blob.to_string());
+        if known.len() > KNOWN_BLOBS {
+            known.remove(0);
+        }
+    }
+
+    /// Carry on the record of what `earlier` handled for the same wallet.
+    pub(crate) fn continue_from(&mut self, earlier: &Self) {
+        self.known_blobs = earlier.known_blobs.clone();
     }
 
     #[cfg(test)]
@@ -200,11 +279,11 @@ impl RingPersister for SignalRingPersister {
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &encrypted);
 
         let mut store = PendingStore::register()?;
+        self.remember(&encrypted_data);
         (self.outbox)(StoreRingDatabaseUpdate {
             request_id: store.request_id.clone(),
             wallet_id: self.wallet_id.clone(),
             encrypted_data,
-            ring_database_json: plaintext.to_string(),
         });
 
         match timeout(self.timeout, &mut store.answer).await {
@@ -290,33 +369,124 @@ mod tests {
         assert_eq!(task.await.expect("persist task"), Ok(()));
     }
 
-    /// What Dart is asked to write is ciphertext under the wallet's own key: the wallet's
-    /// password opens it, and it holds the database.
+    /// What Dart is asked to write is ciphertext under the wallet's own key, and nothing
+    /// else travels with it: the persister that sealed it opens it again, and so does
+    /// the wallet's password.
     #[tokio::test]
-    async fn the_update_carries_the_rings_encrypted_as_wallet_data_is() {
+    async fn the_update_carries_the_rings_sealed_and_nothing_else() {
         let (persister, updates) = persister("wallet-a");
+        let opener = persister.clone();
         let (task, update) = persist_until_sent(persister, &updates).await;
         confirm_stored(&update.request_id, Ok(()));
         task.await.expect("persist task").expect("stored");
 
         assert_eq!(update.wallet_id, "wallet-a");
+        let sent = serde_json::to_string(&update).expect("the signal as Dart receives it");
         assert!(
-            !update.encrypted_data.contains(KEY_IMAGE),
-            "the blob to store must not hold the rings in the clear"
+            !sent.contains(KEY_IMAGE) && !sent.contains("offsets"),
+            "the signal must not hold the rings in the clear: {sent}"
         );
+        assert_eq!(opener.open(&update.encrypted_data).expect("opens"), rings());
+
         let blob = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             &update.encrypted_data,
         )
         .expect("base64");
         let opened = monero_rust::decrypt(&blob, PASSWORD).expect("the wallet's password opens it");
-        let stored = String::from_utf8(opened).expect("utf-8");
-        assert_eq!(stored, update.ring_database_json);
-        assert_eq!(
-            stored_ring_database(Some(&stored)).expect("a ring database"),
-            rings()
-        );
+        let stored: RingDatabase = serde_json::from_slice(&opened).expect("a ring database");
+        assert_eq!(stored, rings());
         assert!(monero_rust::decrypt(&blob, "another password").is_err());
+    }
+
+    /// A blob opens only with the key it was sealed under. The same password with
+    /// another salt is another key.
+    #[tokio::test]
+    async fn a_blob_does_not_open_under_another_key() {
+        let (persister, updates) = persister("wallet-a");
+        let (task, update) = persist_until_sent(persister, &updates).await;
+        confirm_stored(&update.request_id, Ok(()));
+        task.await.expect("persist task").expect("stored");
+
+        let (same_password_new_salt, _) = self::persister("wallet-a");
+        let error = same_password_new_salt
+            .open(&update.encrypted_data)
+            .expect_err("another key must not open it");
+        assert!(
+            error.starts_with("The stored ring database could not be opened with the key given"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_sealed_ring_database_does_not_open() {
+        let (persister, _updates) = persister("wallet-a");
+        for not_a_blob in ["", "not base64 !", "c2hvcnQ=", "{\"rings\":{}}"] {
+            let error = persister
+                .open(not_a_blob)
+                .expect_err("only a sealed ring database opens");
+            assert!(
+                error.starts_with("The stored ring database could not be opened"),
+                "{not_a_blob:?}: {error}"
+            );
+        }
+    }
+
+    /// A blob that opens but holds something other than a ring database, such as a
+    /// wallet's data sealed under the same key, is not loaded as rings.
+    #[test]
+    fn a_blob_that_holds_no_ring_database_does_not_open() {
+        let (key, salt) = monero_rust::derive_key_fresh(PASSWORD).expect("a derived key");
+        let persister = SignalRingPersister::new(
+            "wallet-a",
+            &hex::encode(&*key),
+            &hex::encode(salt),
+            dart_outbox(),
+        )
+        .expect("a persister");
+        let sealed =
+            monero_rust::encrypt_with_key(b"[1, 2, 3]", &key, &salt).expect("a sealed blob");
+        let blob = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sealed);
+        assert!(persister.open(&blob).is_err());
+    }
+
+    /// The persister remembers the blobs it sealed, from the moment they are sent: it is
+    /// how a later load recognises one of its own after the key has changed, whether or
+    /// not the answer to that write ever arrived.
+    #[tokio::test]
+    async fn the_blobs_it_sealed_are_remembered() {
+        let (persister, updates) = persister("wallet-a");
+        let watcher = persister.clone();
+        assert!(!watcher.knows("anything"));
+
+        let (task, unanswered) = persist_until_sent(
+            persister.clone().with_timeout(Duration::from_millis(20)),
+            &updates,
+        )
+        .await;
+        assert!(task.await.expect("persist task").is_err());
+        assert!(
+            watcher.knows(&unanswered.encrypted_data),
+            "the write may have happened"
+        );
+
+        let (task, stored) = persist_until_sent(persister, &updates).await;
+        confirm_stored(&stored.request_id, Ok(()));
+        task.await.expect("persist task").expect("stored");
+        assert!(watcher.knows(&stored.encrypted_data));
+        assert!(watcher.knows(&unanswered.encrypted_data));
+        assert!(!watcher.knows("a blob from somewhere else"));
+    }
+
+    #[test]
+    fn only_the_newest_blobs_are_remembered() {
+        let (persister, _updates) = persister("wallet-a");
+        for n in 0..=KNOWN_BLOBS {
+            persister.remember(&format!("blob-{n}"));
+        }
+        assert!(!persister.knows("blob-0"));
+        assert!(persister.knows("blob-1"));
+        assert!(persister.knows(&format!("blob-{KNOWN_BLOBS}")));
     }
 
     #[tokio::test]
@@ -358,15 +528,6 @@ mod tests {
         let first = next_request_id().expect("an id");
         let second = next_request_id().expect("an id");
         assert_ne!(first, second);
-    }
-
-    #[test]
-    fn a_wallet_with_nothing_stored_starts_from_an_empty_database() {
-        assert_eq!(
-            stored_ring_database(None).expect("default"),
-            RingDatabase::default()
-        );
-        assert!(stored_ring_database(Some("not json")).is_err());
     }
 
     #[test]

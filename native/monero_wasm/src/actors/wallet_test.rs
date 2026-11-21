@@ -746,13 +746,53 @@ fn ring(offsets: &[u64]) -> DecoySelection {
     }
 }
 
-fn ring_storage(wallet_id: &str, stored: Option<&monero_rust::RingDatabase>) -> RingStorage {
+/// The ring key most of these wallets are loaded with, and another one.
+const KEY: (&str, &str) = (
+    "1111111111111111111111111111111111111111111111111111111111111111",
+    "22222222222222222222222222222222",
+);
+const OTHER_KEY: (&str, &str) = (
+    "3333333333333333333333333333333333333333333333333333333333333333",
+    "44444444444444444444444444444444",
+);
+
+/// The ring storage of `wallet_id` under `key`, as the persister keeps it.
+fn ring_store(wallet_id: &str, key: (&str, &str)) -> crate::ring_storage::SignalRingPersister {
+    crate::ring_storage::SignalRingPersister::new(
+        wallet_id,
+        key.0,
+        key.1,
+        crate::ring_storage::dart_outbox(),
+    )
+    .expect("a ring store")
+}
+
+/// A ring database sealed under `key`, as Dart would hold it.
+fn sealed(rings: &monero_rust::RingDatabase, key: (&str, &str)) -> String {
+    let key_bytes: [u8; 32] = hex::decode(key.0)
+        .expect("hex")
+        .try_into()
+        .expect("32 bytes");
+    let salt: [u8; 16] = hex::decode(key.1)
+        .expect("hex")
+        .try_into()
+        .expect("16 bytes");
+    let json = serde_json::to_vec(rings).expect("ring JSON");
+    let blob = monero_rust::encrypt_with_key(&json, &key_bytes, &salt).expect("a sealed blob");
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, blob)
+}
+
+fn ring_storage_with(wallet_id: &str, key: (&str, &str), blob: Option<String>) -> RingStorage {
     RingStorage {
         wallet_id: wallet_id.to_string(),
-        key_hex: "11".repeat(32),
-        salt_hex: "22".repeat(16),
-        ring_database_json: stored.map(|rings| serde_json::to_string(rings).expect("ring JSON")),
+        key_hex: key.0.to_string(),
+        salt_hex: key.1.to_string(),
+        encrypted_data: blob,
     }
+}
+
+fn ring_storage(wallet_id: &str, stored: Option<&monero_rust::RingDatabase>) -> RingStorage {
+    ring_storage_with(wallet_id, KEY, stored.map(|rings| sealed(rings, KEY)))
 }
 
 fn restore_with_rings(
@@ -797,8 +837,54 @@ async fn next_store_request(
     panic!("no ring store request was sent");
 }
 
+/// What a store request holds, opened with the key the wallet was loaded with.
 fn stored_rings(update: &StoreRingDatabaseUpdate) -> monero_rust::RingDatabase {
-    serde_json::from_str(&update.ring_database_json).expect("a ring database")
+    ring_store(&update.wallet_id, KEY)
+        .open(&update.encrypted_data)
+        .expect("the store request opens with the wallet's ring key")
+}
+
+/// Record a ring for `output` and store it, answering the store request as Dart would.
+/// Returns the blob Dart now holds.
+async fn spend_and_store(
+    wallet: &WalletActor,
+    updates: &std::sync::mpsc::Receiver<StoreRingDatabaseUpdate>,
+    output: &monero_rust::WalletOutput,
+    offsets: &[u64],
+) -> String {
+    let state = wallet.shared_state();
+    state
+        .lock()
+        .await
+        .record_input_rings(&[InputRing {
+            key_image: output.key_image.clone(),
+            ring: ring(offsets),
+        }])
+        .expect("a ring");
+    let storing = {
+        let state = state.clone();
+        tokio::spawn(async move { state.lock().await.store_rings().await })
+    };
+    let update = next_store_request(updates).await;
+    assert!(crate::ring_storage::confirm_stored(
+        &update.request_id,
+        Ok(())
+    ));
+    storing.await.expect("store task").expect("stored");
+    update.encrypted_data
+}
+
+/// Let the tasks a handler spawned run, and say whether a store request was sent.
+async fn store_request_after_settling(
+    updates: &std::sync::mpsc::Receiver<StoreRingDatabaseUpdate>,
+) -> Option<StoreRingDatabaseUpdate> {
+    for _ in 0..200 {
+        if let Ok(update) = updates.try_recv() {
+            return Some(update);
+        }
+        tokio::task::yield_now().await;
+    }
+    None
 }
 
 /// The rings a wallet stored are in its state again once it is loaded, attached to the
@@ -965,47 +1051,189 @@ async fn a_wallet_loaded_without_ring_storage_cannot_store_a_ring() {
     assert!(error.contains("no ring persister"), "{error}");
 }
 
-/// Stored rings that cannot be read are not replaced by an empty database: the wallet is
-/// left unable to store rings, and so unable to send, until they load.
+/// Stored rings that cannot be opened are not replaced by an empty database: the wallet is
+/// left unable to store rings, and so unable to send, until they load. That goes for a
+/// blob that is damaged and for one sealed under a key other than the one given.
 #[tokio::test]
-async fn unreadable_stored_rings_are_not_overwritten() {
+async fn stored_rings_that_do_not_open_are_not_overwritten() {
+    let output = make_test_output("to_spend", 0, 1_000, 100);
+    let mut earlier = monero_rust::WalletState::new();
+    earlier
+        .restore_ring_database(monero_rust::RingDatabase::default())
+        .expect("an empty database");
+    earlier.add_outputs(vec![output.clone()]);
+    earlier
+        .record_input_rings(&[InputRing {
+            key_image: output.key_image.clone(),
+            ring: ring(&[5, 2, 9]),
+        }])
+        .expect("a ring");
+    let under_another_key = sealed(earlier.ring_database(), OTHER_KEY);
+    let mut damaged = sealed(earlier.ring_database(), KEY);
+    damaged.replace_range(40..44, "AAAA");
+
+    for blob in [
+        under_another_key,
+        damaged,
+        "{ not a ring database".to_string(),
+    ] {
+        let (mut wallet, updates) = wallet_with_ring_outbox();
+        let test_ctx = Context::new();
+        wallet
+            .notify(
+                restore_with_rings(
+                    BIP39_SEED,
+                    vec![output.clone()],
+                    Some(ring_storage_with("wallet-a", KEY, Some(blob))),
+                ),
+                &test_ctx,
+            )
+            .await;
+
+        let state = wallet.shared_state();
+        let mut state = state.lock().await;
+        assert_eq!(
+            state.outputs().len(),
+            1,
+            "the wallet itself is still loaded"
+        );
+        assert!(state.ring_database().is_empty());
+        state
+            .record_input_rings(&[InputRing {
+                key_image: output.key_image.clone(),
+                ring: ring(&[7, 1, 3]),
+            }])
+            .expect("a ring");
+        assert!(
+            state.store_rings().await.is_err(),
+            "a build or relay must be refused"
+        );
+        assert!(
+            updates.try_recv().is_err(),
+            "nothing may be written over the stored rings"
+        );
+    }
+}
+
+/// A wallet with nothing stored yet is a different matter: it is loaded without a blob,
+/// starts from an empty ring database, and can store the first ring chosen for it.
+#[tokio::test]
+async fn a_wallet_with_nothing_stored_starts_empty_and_can_store() {
     let (mut wallet, updates) = wallet_with_ring_outbox();
     let test_ctx = Context::new();
     let output = make_test_output("to_spend", 0, 1_000, 100);
-    let mut storage = ring_storage("wallet-a", None);
-    storage.ring_database_json = Some("{ not a ring database".to_string());
     wallet
         .notify(
-            restore_with_rings(BIP39_SEED, vec![output.clone()], Some(storage)),
+            restore_with_rings(
+                BIP39_SEED,
+                vec![output.clone()],
+                Some(ring_storage("wallet-a", None)),
+            ),
             &test_ctx,
         )
         .await;
-
-    let state = wallet.shared_state();
-    let mut state = state.lock().await;
-    assert_eq!(
-        state.outputs().len(),
-        1,
-        "the wallet itself is still loaded"
-    );
-    state
-        .record_input_rings(&[InputRing {
-            key_image: output.key_image.clone(),
-            ring: ring(&[7, 1, 3]),
-        }])
-        .expect("a ring");
-    assert!(state.persist_rings().await.is_err());
     assert!(
-        updates.try_recv().is_err(),
-        "nothing may be written over the stored rings"
+        store_request_after_settling(&updates).await.is_none(),
+        "an empty database is not written"
+    );
+    assert!(
+        wallet
+            .shared_state()
+            .lock()
+            .await
+            .ring_database()
+            .is_empty()
+    );
+
+    let blob = spend_and_store(&wallet, &updates, &output, &[7, 1, 3]).await;
+    assert_eq!(
+        ring_store("wallet-a", KEY)
+            .open(&blob)
+            .expect("opens")
+            .ring(&output.key_image),
+        Some(&ring(&[7, 1, 3]))
     );
 }
 
 /// Loading the same wallet again - the send path does it before every transaction - with
-/// an older copy of its rings must not lose the ones recorded since.
+/// an older blob than the newest must not lose the rings recorded since. The blob is
+/// merged into the rings held, never swapped in for them, and because what Dart handed
+/// back is behind, the rings are stored again before the load is answered.
 #[tokio::test]
-async fn loading_the_same_wallet_again_keeps_rings_recorded_since() {
-    let (mut wallet, _updates) = wallet_with_ring_outbox();
+async fn an_older_blob_never_replaces_newer_rings_and_is_stored_over() {
+    let (mut wallet, updates) = wallet_with_ring_outbox();
+    let test_ctx = Context::new();
+    let first = make_test_output("first", 0, 1_000, 100);
+    let second = make_test_output("second", 0, 2_000, 101);
+    let hydrate = |blob: Option<String>| {
+        restore_with_rings(
+            BIP39_SEED,
+            vec![first.clone(), second.clone()],
+            Some(ring_storage_with("wallet-a", KEY, blob)),
+        )
+    };
+    wallet.notify(hydrate(None), &test_ctx).await;
+    let older = spend_and_store(&wallet, &updates, &first, &[7, 1, 3]).await;
+    let newest = spend_and_store(&wallet, &updates, &second, &[9, 4, 2]).await;
+    assert_ne!(older, newest);
+
+    wallet.notify(hydrate(Some(older)), &test_ctx).await;
+
+    let update = store_request_after_settling(&updates)
+        .await
+        .expect("the rings the older blob lacks are stored again");
+    let stored = stored_rings(&update);
+    assert_eq!(stored.ring(&first.key_image), Some(&ring(&[7, 1, 3])));
+    assert_eq!(stored.ring(&second.key_image), Some(&ring(&[9, 4, 2])));
+    crate::ring_storage::confirm_stored(&update.request_id, Ok(()));
+
+    let state = wallet.shared_state();
+    let state = state.lock().await;
+    assert_eq!(
+        state.ring_database().ring(&second.key_image),
+        Some(&ring(&[9, 4, 2])),
+        "the newer ring was replaced by the older blob"
+    );
+}
+
+/// The ordinary case: Dart hands back the newest blob. Nothing changes and nothing is
+/// written.
+#[tokio::test]
+async fn handing_back_the_newest_blob_asks_for_no_write() {
+    let (mut wallet, updates) = wallet_with_ring_outbox();
+    let test_ctx = Context::new();
+    let output = make_test_output("to_spend", 0, 1_000, 100);
+    let hydrate = |blob: Option<String>| {
+        restore_with_rings(
+            BIP39_SEED,
+            vec![output.clone()],
+            Some(ring_storage_with("wallet-a", KEY, blob)),
+        )
+    };
+    wallet.notify(hydrate(None), &test_ctx).await;
+    let newest = spend_and_store(&wallet, &updates, &output, &[7, 1, 3]).await;
+
+    for _ in 0..3 {
+        wallet
+            .notify(hydrate(Some(newest.clone())), &test_ctx)
+            .await;
+        assert!(store_request_after_settling(&updates).await.is_none());
+    }
+    let state = wallet.shared_state();
+    let mut state = state.lock().await;
+    assert_eq!(
+        state.ring_database().ring(&output.key_image),
+        Some(&ring(&[7, 1, 3]))
+    );
+    state.store_rings().await.expect("nothing left to store");
+    assert!(updates.try_recv().is_err());
+}
+
+/// A wallet that holds rings and is told nothing is stored for it does not start over:
+/// it keeps its rings and stores them.
+#[tokio::test]
+async fn a_held_wallet_told_nothing_is_stored_keeps_and_stores_its_rings() {
+    let (mut wallet, updates) = wallet_with_ring_outbox();
     let test_ctx = Context::new();
     let output = make_test_output("to_spend", 0, 1_000, 100);
     let hydrate = || {
@@ -1016,24 +1244,309 @@ async fn loading_the_same_wallet_again_keeps_rings_recorded_since() {
         )
     };
     wallet.notify(hydrate(), &test_ctx).await;
-    wallet
-        .shared_state()
-        .lock()
-        .await
-        .record_input_rings(&[InputRing {
-            key_image: output.key_image.clone(),
-            ring: ring(&[7, 1, 3]),
-        }])
-        .expect("a ring");
+    spend_and_store(&wallet, &updates, &output, &[7, 1, 3]).await;
 
     wallet.notify(hydrate(), &test_ctx).await;
 
+    let update = store_request_after_settling(&updates)
+        .await
+        .expect("the rings held are stored");
+    assert_eq!(
+        stored_rings(&update).ring(&output.key_image),
+        Some(&ring(&[7, 1, 3]))
+    );
+    crate::ring_storage::confirm_stored(&update.request_id, Ok(()));
     let state = wallet.shared_state();
     let state = state.lock().await;
     assert_eq!(
         state.ring_database().ring(&output.key_image),
         Some(&ring(&[7, 1, 3]))
     );
+}
+
+/// The key can change while the wallet is held, as after a change of password. The blob
+/// Dart holds is sealed under the old key and does not open with the new one, but it is
+/// a blob this process wrote, so its rings are the ones held: they are stored again
+/// under the new key, and nothing is sent until that write is confirmed.
+#[tokio::test]
+async fn changing_the_key_of_a_held_wallet_stores_its_rings_under_the_new_key() {
+    let (mut wallet, updates) = wallet_with_ring_outbox();
+    let test_ctx = Context::new();
+    let output = make_test_output("to_spend", 0, 1_000, 100);
+    let hydrate = |key: (&str, &str), blob: &str| {
+        restore_with_rings(
+            BIP39_SEED,
+            vec![output.clone()],
+            Some(ring_storage_with("wallet-a", key, Some(blob.to_string()))),
+        )
+    };
+    wallet
+        .notify(
+            restore_with_rings(
+                BIP39_SEED,
+                vec![output.clone()],
+                Some(ring_storage("wallet-a", None)),
+            ),
+            &test_ctx,
+        )
+        .await;
+    let under_old_key = spend_and_store(&wallet, &updates, &output, &[7, 1, 3]).await;
+
+    wallet
+        .notify(hydrate(OTHER_KEY, &under_old_key), &test_ctx)
+        .await;
+
+    let update = store_request_after_settling(&updates)
+        .await
+        .expect("the rings are stored again under the new key");
+    assert_ne!(update.encrypted_data, under_old_key);
+    assert!(
+        ring_store("wallet-a", KEY)
+            .open(&update.encrypted_data)
+            .is_err(),
+        "the old key must no longer open what is stored"
+    );
+    assert_eq!(
+        ring_store("wallet-a", OTHER_KEY)
+            .open(&update.encrypted_data)
+            .expect("the new key opens it")
+            .ring(&output.key_image),
+        Some(&ring(&[7, 1, 3]))
+    );
+    assert!(
+        wallet.shared_state().try_lock().is_err(),
+        "the state is held until the write under the new key is answered, so no build \
+         can go on before it"
+    );
+    crate::ring_storage::confirm_stored(&update.request_id, Ok(()));
+
+    // From here the new blob and the new key are the pair Dart hands back.
+    wallet
+        .notify(hydrate(OTHER_KEY, &update.encrypted_data), &test_ctx)
+        .await;
+    assert!(store_request_after_settling(&updates).await.is_none());
+    let state = wallet.shared_state();
+    let mut state = state.lock().await;
+    state.store_rings().await.expect("nothing left to store");
+    assert_eq!(
+        state.ring_database().ring(&output.key_image),
+        Some(&ring(&[7, 1, 3]))
+    );
+}
+
+/// If the write under the new key fails, the change of key is given up: the rings must
+/// not end up sealed under a key Dart did not keep, where the wallet's password would no
+/// longer open them. The next write goes out under the old key again.
+#[tokio::test]
+async fn a_key_change_whose_write_fails_is_given_up() {
+    let (mut wallet, updates) = wallet_with_ring_outbox();
+    let test_ctx = Context::new();
+    let output = make_test_output("to_spend", 0, 1_000, 100);
+    let hydrate = |key: (&str, &str), blob: &str| {
+        restore_with_rings(
+            BIP39_SEED,
+            vec![output.clone()],
+            Some(ring_storage_with("wallet-a", key, Some(blob.to_string()))),
+        )
+    };
+    wallet
+        .notify(
+            restore_with_rings(
+                BIP39_SEED,
+                vec![output.clone()],
+                Some(ring_storage("wallet-a", None)),
+            ),
+            &test_ctx,
+        )
+        .await;
+    let under_old_key = spend_and_store(&wallet, &updates, &output, &[7, 1, 3]).await;
+
+    wallet
+        .notify(hydrate(OTHER_KEY, &under_old_key), &test_ctx)
+        .await;
+    let refused = store_request_after_settling(&updates)
+        .await
+        .expect("a write under the new key");
+    crate::ring_storage::confirm_stored(&refused.request_id, Err("storage is full".to_string()));
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+
+    // What a build does first. It stores under the old key, the one Dart still has.
+    let state = wallet.shared_state();
+    let building = {
+        let state = state.clone();
+        tokio::spawn(async move { state.lock().await.store_rings().await })
+    };
+    let update = next_store_request(&updates).await;
+    assert_eq!(
+        stored_rings(&update).ring(&output.key_image),
+        Some(&ring(&[7, 1, 3])),
+        "the rings go back under the old key"
+    );
+    assert!(!building.is_finished(), "a build went on before the write");
+    crate::ring_storage::confirm_stored(&update.request_id, Ok(()));
+    building.await.expect("store task").expect("stored");
+
+    // The refused write may have happened all the same. If Dart hands that blob back
+    // with the old key, it is still recognised as this wallet's own and stored over.
+    wallet
+        .notify(hydrate(KEY, &refused.encrypted_data), &test_ctx)
+        .await;
+    let again = store_request_after_settling(&updates)
+        .await
+        .expect("the blob under the abandoned key is stored over");
+    assert_eq!(
+        stored_rings(&again).ring(&output.key_image),
+        Some(&ring(&[7, 1, 3]))
+    );
+    crate::ring_storage::confirm_stored(&again.request_id, Ok(()));
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        state.lock().await.ring_database().ring(&output.key_image),
+        Some(&ring(&[7, 1, 3]))
+    );
+}
+
+/// Only its own blob lets a held wallet change key. A blob that does not open and that
+/// this process never wrote could hold anything, so it is refused like any other.
+#[tokio::test]
+async fn an_unknown_blob_that_does_not_open_is_refused_even_for_a_held_wallet() {
+    let (mut wallet, updates) = wallet_with_ring_outbox();
+    let test_ctx = Context::new();
+    let output = make_test_output("to_spend", 0, 1_000, 100);
+    wallet
+        .notify(
+            restore_with_rings(
+                BIP39_SEED,
+                vec![output.clone()],
+                Some(ring_storage("wallet-a", None)),
+            ),
+            &test_ctx,
+        )
+        .await;
+    spend_and_store(&wallet, &updates, &output, &[7, 1, 3]).await;
+
+    let someone_elses = sealed(&monero_rust::RingDatabase::default(), KEY);
+    wallet
+        .notify(
+            restore_with_rings(
+                BIP39_SEED,
+                vec![output.clone()],
+                Some(ring_storage_with(
+                    "wallet-a",
+                    OTHER_KEY,
+                    Some(someone_elses),
+                )),
+            ),
+            &test_ctx,
+        )
+        .await;
+
+    assert!(store_request_after_settling(&updates).await.is_none());
+    let state = wallet.shared_state();
+    let mut state = state.lock().await;
+    assert!(state.ring_database().is_empty());
+    state
+        .record_input_rings(&[InputRing {
+            key_image: output.key_image.clone(),
+            ring: ring(&[9, 9, 9]),
+        }])
+        .expect("a ring");
+    assert!(state.store_rings().await.is_err());
+}
+
+/// Across sessions. The key Dart caches is derived with a new salt each time, so the
+/// one from this session does not open a blob written in the last. The key for the blob
+/// itself, derived from the password and the blob's own salt, does.
+#[tokio::test]
+async fn a_blob_from_an_earlier_session_opens_with_the_key_derived_for_it() {
+    const PASSWORD: &str = "correct horse battery staple";
+    let output = make_test_output("to_spend", 0, 1_000, 100);
+    let key_hex = |key: &zeroize::Zeroizing<[u8; 32]>| hex::encode(**key);
+
+    // The first session: nothing stored, a key with a new salt, one spend.
+    let (first_key, first_salt) =
+        crate::actors::storage::derive_key_for(PASSWORD, None).expect("a key");
+    let first_key = (key_hex(&first_key), hex::encode(first_salt));
+    let (mut wallet, updates) = wallet_with_ring_outbox();
+    let test_ctx = Context::new();
+    wallet
+        .notify(
+            restore_with_rings(
+                BIP39_SEED,
+                vec![output.clone()],
+                Some(ring_storage_with(
+                    "wallet-a",
+                    (&first_key.0, &first_key.1),
+                    None,
+                )),
+            ),
+            &test_ctx,
+        )
+        .await;
+    let blob = spend_and_store(&wallet, &updates, &output, &[7, 1, 3]).await;
+    drop(wallet);
+
+    // The next session, a new process. A key with a new salt does not open the blob.
+    let (fresh_key, fresh_salt) =
+        crate::actors::storage::derive_key_for(PASSWORD, None).expect("a key");
+    let (mut wallet, updates) = wallet_with_ring_outbox();
+    wallet
+        .notify(
+            restore_with_rings(
+                BIP39_SEED,
+                vec![output.clone()],
+                Some(ring_storage_with(
+                    "wallet-a",
+                    (&key_hex(&fresh_key), &hex::encode(fresh_salt)),
+                    Some(blob.clone()),
+                )),
+            ),
+            &test_ctx,
+        )
+        .await;
+    assert!(
+        wallet
+            .shared_state()
+            .lock()
+            .await
+            .ring_database()
+            .is_empty(),
+        "a key with another salt must not open the blob"
+    );
+    drop(wallet);
+
+    // The key derived for the blob does, and the wallet goes on where it left off.
+    let (blob_key, blob_salt) =
+        crate::actors::storage::derive_key_for(PASSWORD, Some(&blob)).expect("the blob's key");
+    assert_eq!(hex::encode(blob_salt), first_key.1);
+    let (mut wallet, updates_again) = wallet_with_ring_outbox();
+    wallet
+        .notify(
+            restore_with_rings(
+                BIP39_SEED,
+                vec![output.clone()],
+                Some(ring_storage_with(
+                    "wallet-a",
+                    (&key_hex(&blob_key), &hex::encode(blob_salt)),
+                    Some(blob),
+                )),
+            ),
+            &test_ctx,
+        )
+        .await;
+    assert!(store_request_after_settling(&updates_again).await.is_none());
+    let state = wallet.shared_state();
+    let state = state.lock().await;
+    assert_eq!(
+        state.ring_database().ring(&output.key_image),
+        Some(&ring(&[7, 1, 3]))
+    );
+    assert_eq!(state.outputs()[0].ring, Some(ring(&[7, 1, 3])));
+    drop(updates);
 }
 
 /// A stored ring that differs from the one held for the same output is a conflict the

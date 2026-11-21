@@ -80,6 +80,7 @@ impl StorageActor {
                 .notify(DeriveKey {
                     request_id: dart_msg.request_id,
                     password: dart_msg.password,
+                    for_encrypted_data: dart_msg.for_encrypted_data,
                 })
                 .await;
         }
@@ -256,12 +257,63 @@ impl Notifiable<LoadWalletData> for StorageActor {
 pub struct DeriveKey {
     pub request_id: String,
     pub password: String,
+    /// A stored blob to derive the key for, in place of a key with a new salt.
+    pub for_encrypted_data: Option<String>,
+}
+
+/// The key `password` gives: with a new salt, or, for a stored blob, with that blob's
+/// salt and only if the key opens it.
+///
+/// A blob carries the salt its key was derived with, so the same password gives its key
+/// again in a later session. Deriving it here, and checking it against the blob, is what
+/// lets Dart hand the wallet actor a key that opens the stored ring database without
+/// ever opening it itself.
+pub(crate) fn derive_key_for(
+    password: &str,
+    for_encrypted_data: Option<&str>,
+) -> Result<(zeroize::Zeroizing<[u8; 32]>, [u8; 16]), ErrorResponse> {
+    let Some(encrypted_data) = for_encrypted_data else {
+        return encryption::derive_key_fresh(password).map_err(|e| {
+            ErrorResponse::new(ERR_ENCRYPTION, format!("Key derivation failed: {}", e))
+        });
+    };
+    let not_ours = || {
+        ErrorResponse::new(
+            ERR_DECRYPTION,
+            "Invalid encrypted data: no key can be derived for it",
+        )
+        .with_hint("The stored data may be corrupted")
+    };
+    let sealed = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encrypted_data)
+        .map_err(|_| not_ours())?;
+    let salt: [u8; 16] = sealed
+        .get(..16)
+        .and_then(|salt| salt.try_into().ok())
+        .ok_or_else(not_ours)?;
+    let key = encryption::derive_key(password, &salt)
+        .map_err(|e| ErrorResponse::new(ERR_ENCRYPTION, format!("Key derivation failed: {}", e)))?;
+    match encryption::decrypt_with_key(&sealed, &key, &salt) {
+        // Only that it opens matters here; what it holds is not looked at or kept.
+        Ok(plaintext) => drop(zeroize::Zeroizing::new(plaintext)),
+        Err(encryption::EncryptionError::InvalidData) => return Err(not_ours()),
+        Err(e) => {
+            return Err(ErrorResponse::new(
+                ERR_DECRYPTION,
+                format!("The stored data does not open with this password: {}", e),
+            )
+            .with_hint(
+                "Check that the password is correct. If it is, the stored data is damaged or \
+                 was sealed under another password",
+            ));
+        }
+    }
+    Ok((key, salt))
 }
 
 #[async_trait]
 impl Notifiable<DeriveKey> for StorageActor {
     async fn notify(&mut self, msg: DeriveKey, _ctx: &Context<Self>) {
-        match encryption::derive_key_fresh(&msg.password) {
+        match derive_key_for(&msg.password, msg.for_encrypted_data.as_deref()) {
             Ok((key, salt)) => {
                 EncryptionKeyDerivedResponse {
                     request_id: msg.request_id.clone(),
@@ -275,9 +327,7 @@ impl Notifiable<DeriveKey> for StorageActor {
                 }
                 .send_signal_to_dart();
             }
-            Err(e) => {
-                let err =
-                    ErrorResponse::new(ERR_ENCRYPTION, format!("Key derivation failed: {}", e));
+            Err(err) => {
                 EncryptionKeyDerivedResponse {
                     request_id: msg.request_id.clone(),
                     success: false,
@@ -383,5 +433,63 @@ impl Notifiable<SaveWithKey> for StorageActor {
                 .send_signal_to_dart();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sealed(plaintext: &[u8], password: &str) -> String {
+        let (key, salt) = encryption::derive_key_fresh(password).expect("a key");
+        let blob = encryption::encrypt_with_key(plaintext, &key, &salt).expect("a blob");
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, blob)
+    }
+
+    /// The case this exists for: a blob written in an earlier session, under a key whose
+    /// salt nobody kept, opens again with the key the password gives for it.
+    #[test]
+    fn the_key_derived_for_a_blob_opens_it() {
+        let blob = sealed(b"rings", "pw");
+        let (key, salt) = derive_key_for("pw", Some(&blob)).expect("the blob's key");
+
+        let bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &blob).expect("b64");
+        assert_eq!(
+            &bytes[..16],
+            &salt,
+            "the key is derived with the blob's salt"
+        );
+        assert_eq!(
+            encryption::decrypt_with_key(&bytes, &key, &salt).expect("opens"),
+            b"rings"
+        );
+        // And it is stable: asking again gives the same key, so two sessions agree.
+        let (again, same_salt) = derive_key_for("pw", Some(&blob)).expect("the blob's key");
+        assert_eq!(*again, *key);
+        assert_eq!(same_salt, salt);
+    }
+
+    #[test]
+    fn a_wrong_password_gives_no_key_for_a_blob() {
+        let blob = sealed(b"rings", "pw");
+        let error = derive_key_for("another password", Some(&blob)).expect_err("no key");
+        assert_eq!(error.code, ERR_DECRYPTION);
+        assert!(error.message.contains("does not open"), "{}", error.message);
+    }
+
+    #[test]
+    fn data_that_is_no_blob_gives_no_key() {
+        for not_a_blob in ["", "not base64 !", "c2hvcnQ="] {
+            let error = derive_key_for("pw", Some(not_a_blob)).expect_err("no key");
+            assert_eq!(error.code, ERR_DECRYPTION, "{not_a_blob:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_blob_the_key_has_a_new_salt() {
+        let (_, first) = derive_key_for("pw", None).expect("a key");
+        let (_, second) = derive_key_for("pw", None).expect("a key");
+        assert_ne!(first, second);
     }
 }

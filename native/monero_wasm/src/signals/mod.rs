@@ -545,10 +545,21 @@ pub struct WalletDataLoadedResponse {
 
 // --- Derived-key encryption signals (for auto-save without caching raw password) ---
 
+/// Derive an encryption key from a password.
+///
+/// Without `for_encrypted_data` the key gets a new random salt, for data about to be
+/// written. With it, the key is the one that opens that stored blob: it is derived with
+/// the blob's own salt, and the answer is a success only if it does open the blob, so a
+/// wrong password or a damaged blob shows here. That is how the key for a wallet's
+/// stored ring database is obtained at unlock; see `RingStorage`.
 #[derive(Deserialize)]
 pub struct DeriveEncryptionKeyRequest {
     pub request_id: String,
     pub password: String,
+    /// A blob this crate encrypted (`StoreRingDatabaseUpdate.encrypted_data` or
+    /// `WalletDataSavedResponse.encrypted_data`), to get the key that opens it.
+    #[serde(default)]
+    pub for_encrypted_data: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -631,25 +642,30 @@ pub struct StartMultiWalletScanRequest {
 /// The ring chosen for each spend has to outlive the session: an output spent again
 /// with a different ring gives the real input away. The wallet actor will not build or
 /// relay a transaction unless a changed ring database has been stored, and it stores it
-/// through `StoreRingDatabaseUpdate`, encrypted with the key given here.
+/// through `StoreRingDatabaseUpdate`, encrypted with the key given here. Dart keeps the
+/// blob and hands it back; it never holds the rings in the clear.
 #[derive(Deserialize, Clone)]
 pub struct RingStorage {
     /// Which stored wallet the rings belong to. Echoed in every `StoreRingDatabaseUpdate`
     /// so the write lands under this wallet whatever is on screen by then.
     pub wallet_id: String,
-    /// The derived key and salt this wallet's data is encrypted with, as
-    /// `EncryptionKeyDerivedResponse` returned them.
+    /// The key the ring database is sealed with, and its salt, as
+    /// `EncryptionKeyDerivedResponse` returned them. It has to open `encrypted_data`:
+    /// when a blob is stored, derive the key for it with
+    /// `DeriveEncryptionKeyRequest.for_encrypted_data` and keep using that key. A key
+    /// with a new salt is right only when nothing is stored yet, or to change the key of
+    /// a wallet the actor already holds (it then stores the rings again under it).
     pub key_hex: String,
     pub salt_hex: String,
-    /// The ring database stored for this wallet, decrypted: the newest
-    /// `StoreRingDatabaseUpdate.ring_database_json` for it, or what
-    /// `LoadWalletDataRequest` returns for the stored blob. Absent only if nothing has
-    /// ever been stored for this wallet.
+    /// The blob stored for this wallet: the newest
+    /// `StoreRingDatabaseUpdate.encrypted_data` for it, unchanged. Absent only if nothing
+    /// has ever been stored for this wallet, in which case its rings start empty. A blob
+    /// that is given must open, or the wallet cannot be sent from.
     #[serde(default)]
-    pub ring_database_json: Option<String>,
+    pub encrypted_data: Option<String>,
 }
 
-/// The key and the rings stay out of logs.
+/// The key and the blob stay out of logs.
 impl std::fmt::Debug for RingStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RingStorage")
@@ -1234,9 +1250,20 @@ pub struct UrDecodeCompleteResponse {
 //
 // Declared last so the numeric ids of the signals above do not move.
 
-/// The answer to `RestoreWalletDataRequest`. A failure means the stored ring database
-/// could not be loaded; the wallet is still loaded for scanning and balances, but the
-/// actor will not build or relay a transaction from it.
+/// The answer to `RestoreWalletDataRequest`, sent once the wallet is loaded and any ring
+/// database write the load called for has been answered. A success means the blob Dart
+/// holds is the rings held here, sealed under the key it gave.
+///
+/// A failure is one of two kinds, and the wallet stays loaded for scanning and balances
+/// in both:
+///
+/// - The rings could not be loaded: the blob given did not open with the key given, it
+///   disagrees with the rings already held, or the key is unusable. The actor refuses to
+///   build or relay until a load succeeds. `error_transient` is false.
+/// - The rings could not be stored again, after a change of key or because the blob
+///   handed over was older than the rings held. `error_transient` is true. A change of
+///   key is not taken up, so keep the previous key; nothing is sent until the write
+///   succeeds, which the next load, build or relay tries again.
 #[derive(Serialize)]
 pub struct WalletDataRestoredResponse {
     pub request_id: String,
@@ -1256,13 +1283,10 @@ pub struct StoreRingDatabaseUpdate {
     pub request_id: String,
     /// `RingStorage.wallet_id` of the wallet these rings belong to.
     pub wallet_id: String,
-    /// The ring database encrypted with that wallet's key, base64, in the format
-    /// `WalletDataSavedResponse.encrypted_data` has. This is what to write, replacing
-    /// whatever is stored for the wallet, atomically.
+    /// The ring database sealed with that wallet's ring key, base64. Opaque: write it,
+    /// replacing whatever is stored for the wallet, atomically, and hand the same string
+    /// back as `RingStorage.encrypted_data` from then on.
     pub encrypted_data: String,
-    /// The same database, not encrypted. Never store this; keep it in memory as the
-    /// `RingStorage.ring_database_json` of the next `RestoreWalletDataRequest`.
-    pub ring_database_json: String,
 }
 
 /// Dart's answer to `StoreRingDatabaseUpdate`: `success` only once `encrypted_data` is
@@ -2244,7 +2268,7 @@ mod tests {
                 "wallet_id": "wallet-a",
                 "key_hex": "aa",
                 "salt_hex": "bb",
-                "ring_database_json": "{\"rings\":{}}"
+                "encrypted_data": "Y2lwaGVydGV4dA=="
             }
         }"#;
         let req: RestoreWalletDataRequest = serde_json::from_str(json).expect("deserialize");
@@ -2252,19 +2276,28 @@ mod tests {
         assert_eq!(storage.wallet_id, "wallet-a");
         assert_eq!(storage.key_hex, "aa");
         assert_eq!(storage.salt_hex, "bb");
-        assert_eq!(
-            storage.ring_database_json.as_deref(),
-            Some("{\"rings\":{}}")
-        );
+        assert_eq!(storage.encrypted_data.as_deref(), Some("Y2lwaGVydGV4dA=="));
 
-        // The key and the rings are not for logs.
+        // The key and the blob are not for logs.
         let debug = format!("{storage:?}");
         assert!(debug.contains("wallet-a"));
         assert!(!debug.contains("aa\""), "{debug}");
-        assert!(!debug.contains("rings"), "{debug}");
+        assert!(!debug.contains("Y2lwaGVydGV4dA"), "{debug}");
     }
 
-    /// A wallet that has never stored rings has no database to hand over, and a request
+    /// The ring database does not cross to Dart in the clear in either direction: a
+    /// request that still carries the old plaintext field has it ignored, not loaded.
+    #[test]
+    fn ring_storage_takes_no_plaintext_ring_database() {
+        let json = r#"{
+            "wallet_id": "wallet-a", "key_hex": "aa", "salt_hex": "bb",
+            "ring_database_json": "{\"rings\":{}}"
+        }"#;
+        let storage: RingStorage = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(storage.encrypted_data, None);
+    }
+
+    /// A wallet that has never stored rings has no blob to hand over, and a request
     /// without ring storage at all still loads the wallet.
     #[test]
     fn restore_wallet_data_request_ring_storage_is_optional() {
@@ -2275,10 +2308,7 @@ mod tests {
             "ring_storage": { "wallet_id": "new", "key_hex": "aa", "salt_hex": "bb" }
         }"#;
         let req: RestoreWalletDataRequest = serde_json::from_str(json).expect("deserialize");
-        assert_eq!(
-            req.ring_storage.expect("ring storage").ring_database_json,
-            None
-        );
+        assert_eq!(req.ring_storage.expect("ring storage").encrypted_data, None);
 
         let json = r#"{
             "request_id": "load-none",
@@ -2295,12 +2325,31 @@ mod tests {
             request_id: "rings-00-1".into(),
             wallet_id: "wallet-a".into(),
             encrypted_data: "Y2lwaGVydGV4dA==".into(),
-            ring_database_json: "{}".into(),
         });
         assert_eq!(json["request_id"], "rings-00-1");
         assert_eq!(json["wallet_id"], "wallet-a");
         assert_eq!(json["encrypted_data"], "Y2lwaGVydGV4dA==");
-        assert_eq!(json["ring_database_json"], "{}");
+        assert_eq!(
+            json.as_object().map(|fields| fields.len()),
+            Some(3),
+            "nothing but the id, the wallet and the sealed blob crosses to Dart"
+        );
+    }
+
+    #[test]
+    fn derive_encryption_key_request_for_stored_data() {
+        let fresh: DeriveEncryptionKeyRequest =
+            serde_json::from_str(r#"{"request_id":"k1","password":"pw"}"#).expect("deserialize");
+        assert_eq!(fresh.for_encrypted_data, None);
+
+        let for_blob: DeriveEncryptionKeyRequest = serde_json::from_str(
+            r#"{"request_id":"k2","password":"pw","for_encrypted_data":"Y2lwaGVydGV4dA=="}"#,
+        )
+        .expect("deserialize");
+        assert_eq!(
+            for_blob.for_encrypted_data.as_deref(),
+            Some("Y2lwaGVydGV4dA==")
+        );
     }
 
     #[test]

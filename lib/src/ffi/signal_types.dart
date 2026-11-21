@@ -265,20 +265,20 @@ class RingStorage {
   final String walletId;
   final String keyHex;
   final String saltHex;
-  final String? ringDatabaseJson;
+  final String? encryptedData;
 
   const RingStorage({
     required this.walletId,
     required this.keyHex,
     required this.saltHex,
-    this.ringDatabaseJson,
+    this.encryptedData,
   });
 
   Map<String, dynamic> toJson() => {
     'wallet_id': walletId,
     'key_hex': keyHex,
     'salt_hex': saltHex,
-    if (ringDatabaseJson != null) 'ring_database_json': ringDatabaseJson,
+    if (encryptedData != null) 'encrypted_data': encryptedData,
   };
 }
 
@@ -1177,14 +1177,17 @@ class LoadWalletDataRequest {
 class DeriveEncryptionKeyRequest {
   final String requestId;
   final String password;
+  final String? forEncryptedData;
   const DeriveEncryptionKeyRequest({
     required this.requestId,
     required this.password,
+    this.forEncryptedData,
   });
 
   void sendSignalToRust() => _send('send_derive_encryption_key_request', {
     'request_id': requestId,
     'password': password,
+    if (forEncryptedData != null) 'for_encrypted_data': forEncryptedData,
   });
 }
 
@@ -3078,13 +3081,11 @@ class StoreRingDatabaseUpdate {
   final String requestId;
   final String walletId;
   final String encryptedData;
-  final String ringDatabaseJson;
 
   const StoreRingDatabaseUpdate({
     required this.requestId,
     required this.walletId,
     required this.encryptedData,
-    required this.ringDatabaseJson,
   });
 
   factory StoreRingDatabaseUpdate.fromJson(Map<String, dynamic> json) =>
@@ -3092,7 +3093,6 @@ class StoreRingDatabaseUpdate {
         requestId: json['request_id'] as String,
         walletId: json['wallet_id'] as String,
         encryptedData: json['encrypted_data'] as String,
-        ringDatabaseJson: json['ring_database_json'] as String,
       );
 
   static Stream<StoreRingDatabaseUpdate> get stream => signalSender

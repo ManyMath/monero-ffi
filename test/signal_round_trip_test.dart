@@ -502,23 +502,36 @@ void main() {
         walletId: 'wallet-a',
         keyHex: 'aabb',
         saltHex: 'ccdd',
-        ringDatabaseJson: '{"rings":{}}',
+        encryptedData: 'Y2lwaGVydGV4dA==',
       );
       final json = storage.toJson();
       expect(json['wallet_id'], 'wallet-a');
       expect(json['key_hex'], 'aabb');
       expect(json['salt_hex'], 'ccdd');
-      expect(json['ring_database_json'], '{"rings":{}}');
+      expect(json['encrypted_data'], 'Y2lwaGVydGV4dA==');
+      expect(json.keys, hasLength(4));
     });
 
-    test('a wallet with no stored rings leaves the database out', () {
+    test('a wallet with no stored rings leaves the blob out', () {
       const storage = RingStorage(
         walletId: 'new-wallet',
         keyHex: 'aabb',
         saltHex: 'ccdd',
       );
       final json = storage.toJson();
-      expect(json.containsKey('ring_database_json'), isFalse);
+      expect(json.containsKey('encrypted_data'), isFalse);
+    });
+
+    test('DeriveEncryptionKeyRequest can ask for the key of a stored blob', () {
+      const fresh = DeriveEncryptionKeyRequest(requestId: 'k1', password: 'pw');
+      expect(fresh.forEncryptedData, isNull);
+
+      const forBlob = DeriveEncryptionKeyRequest(
+        requestId: 'k2',
+        password: 'pw',
+        forEncryptedData: 'Y2lwaGVydGV4dA==',
+      );
+      expect(forBlob.forEncryptedData, 'Y2lwaGVydGV4dA==');
     });
 
     test('RestoreWalletDataRequest holds ring storage', () {
@@ -538,13 +551,12 @@ void main() {
       expect(req.ringStorage?.walletId, 'wallet-a');
     });
 
-    test('StoreRingDatabaseUpdate parses', () {
+    test('StoreRingDatabaseUpdate carries only the sealed blob', () {
       final json = jsonDecode(
         jsonEncode({
           'request_id': 'rings-00-1',
           'wallet_id': 'wallet-a',
           'encrypted_data': 'Y2lwaGVydGV4dA==',
-          'ring_database_json': '{"rings":{}}',
         }),
       );
       final update = StoreRingDatabaseUpdate.fromJson(
@@ -553,7 +565,6 @@ void main() {
       expect(update.requestId, 'rings-00-1');
       expect(update.walletId, 'wallet-a');
       expect(update.encryptedData, 'Y2lwaGVydGV4dA==');
-      expect(update.ringDatabaseJson, '{"rings":{}}');
     });
 
     test('RingDatabaseStoredRequest answers a store request', () {
