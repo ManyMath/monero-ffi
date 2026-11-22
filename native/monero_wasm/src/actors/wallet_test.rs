@@ -1963,3 +1963,118 @@ async fn a_ring_on_chain_that_differs_from_the_recorded_one_is_reported() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A seed's birthday, and a seed that cannot be imported
+// ---------------------------------------------------------------------------
+
+const CLASSIC_SEED: &str = OTHER_SEED;
+const PLAIN_POLYSEED: &str = "unaware yard donate shallow slot sing oil oxygen loyal bench near \
+     hill surround forum execute lamp";
+const ENCRYPTED_POLYSEED: &str = "arm dutch crystal reduce elephant mix squeeze garlic slam brand \
+     tent seed rubber fame summer sample";
+const AMBIGUOUS_POLYSEED: &str =
+    "util ener vita ante ranc eleg indi tale acti circ sist famo fals eter abus admi";
+
+fn birthday(seed: &str) -> crate::signals::SeedBirthdayResponse {
+    crate::actors::wallet::seed_birthday_response(seed, "", 0)
+}
+
+#[test]
+fn a_polyseed_answers_with_its_birthday() {
+    let response = birthday(PLAIN_POLYSEED);
+    assert!(response.success);
+    assert!(
+        response
+            .birthday
+            .is_some_and(|birthday| birthday > 1_600_000_000)
+    );
+
+    let generated =
+        monero_rust::generate_seed(monero_rust::SeedFormat::Polyseed).expect("a Polyseed");
+    let response = birthday(&generated);
+    assert!(response.success);
+    assert!(response.birthday.is_some());
+}
+
+/// Valid seeds of the kinds that carry no birthday are a success with none.
+#[test]
+fn a_valid_seed_without_a_birthday_answers_success_with_none() {
+    for seed in [CLASSIC_SEED, BIP39_SEED] {
+        let response = birthday(seed);
+        assert!(response.success, "{seed}: {:?}", response.error);
+        assert_eq!(response.birthday, None);
+        assert_eq!(response.error_code, None);
+    }
+    let keys =
+        monero_rust::derive_keys(CLASSIC_SEED, monero_rust::Network::Mainnet, "").expect("keys");
+    let view_only = format!(
+        "viewonly:{}:{}",
+        hex::encode(*keys.secret_view_key),
+        hex::encode(keys.public_spend_key)
+    );
+    let response = birthday(&view_only);
+    assert!(response.success, "{:?}", response.error);
+    assert_eq!(response.birthday, None);
+}
+
+/// A seed that cannot be imported is not a seed without a birthday.
+#[test]
+fn a_seed_that_cannot_be_imported_answers_failure_with_its_reason() {
+    for (seed, code, hint) in [
+        (
+            ENCRYPTED_POLYSEED,
+            crate::error_codes::ERR_SEED_ENCRYPTED_POLYSEED,
+            "password",
+        ),
+        (
+            AMBIGUOUS_POLYSEED,
+            crate::error_codes::ERR_SEED_AMBIGUOUS_POLYSEED_LANGUAGE,
+            "language",
+        ),
+        (
+            "unaware yard donate",
+            crate::error_codes::ERR_SEED_INVALID_LENGTH,
+            "16 words",
+        ),
+        (
+            "yard unaware donate shallow slot sing oil oxygen loyal bench near hill surround \
+             forum execute lamp",
+            crate::error_codes::ERR_SEED_INVALID,
+            "typos",
+        ),
+        (
+            "viewonly:not-keys",
+            crate::error_codes::ERR_SEED_INVALID,
+            "typos",
+        ),
+    ] {
+        let response = birthday(seed);
+        assert!(!response.success, "{seed}");
+        assert_eq!(response.birthday, None, "{seed}");
+        assert_eq!(
+            response.error_code,
+            Some(code),
+            "{seed}: {:?}",
+            response.error
+        );
+        assert!(
+            response
+                .error_hint
+                .as_deref()
+                .is_some_and(|h| h.contains(hint)),
+            "{seed}: {:?}",
+            response.error_hint
+        );
+        assert_eq!(response.error_transient, Some(false));
+    }
+}
+
+/// A BIP39 phrase that is not valid fails as before, at conversion.
+#[test]
+fn an_invalid_bip39_seed_answers_failure() {
+    let response =
+        birthday("color ranch color remove subway public water embrace before begin liberty color");
+    assert!(!response.success);
+    assert!(response.error_code.is_some());
+}

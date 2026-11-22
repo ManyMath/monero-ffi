@@ -173,6 +173,10 @@ pub struct GetSeedBirthdayRequest {
     pub bip39_account_index: u32,
 }
 
+/// The birthday a seed carries. Only a Polyseed carries one: a valid classic or BIP39
+/// seed, or valid view-only keys, answer `success` with no birthday. A seed that cannot
+/// be imported (invalid, a password-protected Polyseed, a Polyseed valid in more than
+/// one language) answers failure with the reason's code and hint.
 #[derive(Serialize)]
 pub struct SeedBirthdayResponse {
     pub birthday: Option<u64>,

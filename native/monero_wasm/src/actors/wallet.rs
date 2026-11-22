@@ -83,6 +83,52 @@ fn block_id(height: u64, hash_hex: &str) -> Option<(u64, monero_rust::BlockId)> 
         .map(|id| (height, id))
 }
 
+/// The birthday a seed carries, for choosing where to start scanning.
+///
+/// Only a Polyseed carries one; a classic or BIP39 seed, or view-only keys, answer
+/// success with none. A seed that cannot be imported is a failure with the reason
+/// classified, not a seed without a birthday: answering success for it would send the
+/// user on to restore a wallet that will not open.
+pub(crate) fn seed_birthday_response(
+    seed: &str,
+    passphrase: &str,
+    bip39_account_index: u32,
+) -> SeedBirthdayResponse {
+    let resolved = pre_resolve_bip39(seed, passphrase, bip39_account_index)
+        .map(Zeroizing::new)
+        .and_then(|resolved| {
+            if resolved.starts_with("viewonly:") {
+                monero_rust::parse_view_only_keys(&resolved)
+                    .map(|_| ())
+                    .ok_or_else(|| "Invalid seed phrase: invalid view-only keys".to_string())?;
+            } else {
+                monero_rust::validate_seed(&resolved)?;
+            }
+            Ok(resolved)
+        });
+    match resolved {
+        Ok(resolved) => SeedBirthdayResponse {
+            birthday: monero_rust::seed_birthday(&resolved),
+            success: true,
+            error: None,
+            error_code: None,
+            error_hint: None,
+            error_transient: None,
+        },
+        Err(e) => {
+            let err = crate::error_codes::ErrorResponse::from_string(&e);
+            SeedBirthdayResponse {
+                birthday: None,
+                success: false,
+                error: Some(e),
+                error_code: Some(err.code),
+                error_hint: err.hint,
+                error_transient: Some(err.transient),
+            }
+        }
+    }
+}
+
 /// The rings the chain showed for the wallet's own spends that differ from the ones
 /// recorded for them, since this was last asked, as the signal that tells Dart.
 ///
@@ -681,40 +727,13 @@ impl WalletActor {
     }
 
     async fn listen_to_get_seed_birthday(_self_addr: Address<Self>) {
-        use crate::error_codes::ErrorResponse;
-
         let mut receiver = crate::ffi_web::get_get_seed_birthday_request_receiver();
-        while let Some(dart_msg) = receiver.recv().await {
-            let request = dart_msg;
-            let resolved = match pre_resolve_bip39(
+        while let Some(request) = receiver.recv().await {
+            seed_birthday_response(
                 &request.seed,
                 &request.passphrase,
                 request.bip39_account_index,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    let err = ErrorResponse::from_string(&e);
-                    SeedBirthdayResponse {
-                        birthday: None,
-                        success: false,
-                        error: Some(e),
-                        error_code: Some(err.code),
-                        error_hint: err.hint,
-                        error_transient: Some(err.transient),
-                    }
-                    .send_signal_to_dart();
-                    continue;
-                }
-            };
-            let birthday = monero_rust::seed_birthday(&resolved);
-            SeedBirthdayResponse {
-                birthday,
-                success: true,
-                error: None,
-                error_code: None,
-                error_hint: None,
-                error_transient: None,
-            }
+            )
             .send_signal_to_dart();
         }
     }
