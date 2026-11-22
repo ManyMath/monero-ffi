@@ -37,6 +37,11 @@ workspace/
   monero-cli/
 ```
 
+The browser bundle is made from the wasm32 build with the `wasm-bindgen` CLI, which has
+to be the same version as the `wasm-bindgen` crate the build linked. `Cargo.lock` is the
+one place that version is set (0.2.126 now, the version the core's lockfile uses);
+install the CLI to match it, and `scripts/test-all.sh` fails if the two differ.
+
 Use the fast Rust adapter loop during routine development:
 
 ```sh

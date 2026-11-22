@@ -50,6 +50,22 @@ if ! (cd "$ROOT" && cargo check --workspace --target wasm32-unknown-unknown); th
     record_failure "wasm32 workspace build"
 fi
 
+step "wasm-bindgen CLI matches the lockfile"
+# The CLI that turns the wasm32 build into the browser bundle has to be the very version
+# of the wasm-bindgen crate the build linked. Cargo.lock is where that version is set.
+WASM_BINDGEN_LOCKED="$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/[^0-9.]/, ""); print; exit }' "$ROOT/Cargo.lock")"
+if ! command -v wasm-bindgen >/dev/null 2>&1; then
+    echo "wasm-bindgen CLI not on PATH - skipping (Cargo.lock wants $WASM_BINDGEN_LOCKED)" >&2
+else
+    WASM_BINDGEN_CLI="$(wasm-bindgen --version | awk '{ print $2 }')"
+    if [ "$WASM_BINDGEN_CLI" = "$WASM_BINDGEN_LOCKED" ]; then
+        echo "ok: wasm-bindgen $WASM_BINDGEN_CLI"
+    else
+        echo "wasm-bindgen CLI is $WASM_BINDGEN_CLI but Cargo.lock pins $WASM_BINDGEN_LOCKED" >&2
+        record_failure "wasm-bindgen CLI version"
+    fi
+fi
+
 step "signal generator tests"
 if ! (cd "$ROOT/native/codegen" && cargo test); then
     record_failure "signal generator tests"
