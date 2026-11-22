@@ -28,6 +28,23 @@ if ! (cd "$ROOT" && cargo test --workspace --no-fail-fast); then
     record_failure "Rust workspace tests"
 fi
 
+step "clippy (native, wasm32, signal generator)"
+if ! cargo clippy --version >/dev/null 2>&1; then
+    echo "cargo clippy not installed - skipping the lint tier" >&2
+else
+    # The crates deny unwrap, expect and wildcard imports; every other lint is held at
+    # zero warnings so that a new one stands out.
+    if ! (cd "$ROOT" && cargo clippy --workspace --all-targets -- -D warnings); then
+        record_failure "clippy (native)"
+    fi
+    if ! (cd "$ROOT" && cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings); then
+        record_failure "clippy (wasm32)"
+    fi
+    if ! (cd "$ROOT/native/codegen" && cargo clippy --all-targets -- -D warnings); then
+        record_failure "clippy (signal generator)"
+    fi
+fi
+
 step "wasm32 workspace build"
 if ! (cd "$ROOT" && cargo check --workspace --target wasm32-unknown-unknown); then
     record_failure "wasm32 workspace build"

@@ -5,6 +5,9 @@
 //! or tx_builder.rs, ensuring BIP39 input produces correct results at
 //! the integration boundary.
 
+// The crate denies `unwrap` and `expect`; in a test a failed expectation should panic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 const BIP39_SEED: &str =
     "color ranch color remove subway public water embrace before begin liberty fault";
 const BIP39_EXPECTED_ADDRESS: &str = "49MggvPosJugF8Zq7WAKbsSchz6vbyL6YiUxM4ryfGQDXphs6wiWiXLFWCSshnLPcceGTWUaKfWWMHQAAKESV3TQJVQsL9a";
@@ -104,7 +107,7 @@ fn test_wasm_bip39_to_legacy_conversion() {
 
 #[test]
 fn test_wasm_resolve_seed_bip39_consistency() {
-    let seed = monero_rust::resolve_seed(BIP39_SEED).unwrap();
+    monero_rust::resolve_seed(BIP39_SEED).unwrap();
     // The resolved seed should produce the same keys as direct derive_keys
     let keys = monero_rust::derive_keys(BIP39_SEED, monero_rust::Network::Mainnet, "").unwrap();
     assert_eq!(keys.address.to_string(), BIP39_EXPECTED_ADDRESS);

@@ -322,7 +322,7 @@ impl Notifiable<DeriveKey> for StorageActor {
                     error_code: None,
                     error_hint: None,
                     error_transient: None,
-                    key_hex: Some(hex::encode(&*key)),
+                    key_hex: Some(hex::encode(key.as_slice())),
                     salt_hex: Some(hex::encode(salt)),
                 }
                 .send_signal_to_dart();

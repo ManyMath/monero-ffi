@@ -1,6 +1,22 @@
 use crate::ffi_web::SendToDart;
-use crate::messages::*;
-use crate::signals::*;
+use crate::messages::{
+    AddMempoolPendingSpends, AddPendingSpends, CheckMempoolConflicts, ContinueMultiWalletScan,
+    ContinueScan, GetWalletData, HandleReorg, MarkOutputsSpent, RecordBlockHashes, SetDaemonHeight,
+    StartContinuousScan, StopScan, StoreOutputs, TrackTransaction, UpdateBalance,
+    UpdateMultiWalletScanState, UpdateOutputKeyImages, UpdateScanState, UpdateSpentStatus,
+    WalletData,
+};
+use crate::signals::{
+    AddressDerivedResponse, BalanceResponse, Bip39LegacySeedResponse, BlockHashesResponse,
+    BlockHeightFromTimestampResponse, BlockScanResponse, CreateWalletRequest, DaemonHeightResponse,
+    DoubleSpendConflict, DoubleSpendDetectedResponse, ExportKeysFileResponse, FreezeOutputRequest,
+    FreezeThawResponse, GetBalanceRequest, ImportKeysFileResponse, KeysDerivedResponse,
+    MempoolScanResponse, MoneroTestResponse, MultiWalletScanResponse, OwnedOutput,
+    PendingStateResponse, ReorgDetectedResponse, RingConflict, RingConflictDetectedResponse,
+    RingStorage, SeedBirthdayResponse, SeedGeneratedResponse, SpentStatusUpdatedResponse,
+    SubaddressDerivedResponse, SyncProgressResponse, ThawOutputRequest, TransactionStatusUpdate,
+    WalletConfig, WalletCreatedResponse, WalletDataRestoredResponse, WalletScanResult,
+};
 use async_trait::async_trait;
 use messages::prelude::{Actor, Address, Context, Handler, Notifiable};
 use std::cell::{Cell, RefCell};
@@ -192,10 +208,10 @@ struct PrefetchSlot {
 }
 
 thread_local! {
-    static PREFETCH_SLOT: RefCell<Option<PrefetchSlot>> = RefCell::new(None);
-    static PREFETCH_GENERATION: Cell<u64> = Cell::new(0);
-    static SCANNER_CACHE: RefCell<Option<(u64, monero_rust::CachedScanner)>> = RefCell::new(None);
-    static MULTI_SCANNER_CACHE: RefCell<Option<(u64, monero_rust::CachedScanners)>> = RefCell::new(None);
+    static PREFETCH_SLOT: RefCell<Option<PrefetchSlot>> = const { RefCell::new(None) };
+    static PREFETCH_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static SCANNER_CACHE: RefCell<Option<(u64, monero_rust::CachedScanner)>> = const { RefCell::new(None) };
+    static MULTI_SCANNER_CACHE: RefCell<Option<(u64, monero_rust::CachedScanners)>> = const { RefCell::new(None) };
 }
 
 thread_local! {
@@ -1057,7 +1073,7 @@ impl WalletActor {
                             .as_deref()
                             .map(hex::encode)
                             .unwrap_or_default(),
-                        secret_view_key: hex::encode(&*keys.secret_view_key),
+                        secret_view_key: hex::encode(keys.secret_view_key.as_slice()),
                         public_spend_key: hex::encode(keys.public_spend_key),
                         public_view_key: hex::encode(keys.public_view_key),
                         success: true,
@@ -2728,20 +2744,48 @@ impl Notifiable<ContinueMultiWalletScan> for WalletActor {
         let scan_hydration_seq = hydration_seq();
 
         spawn_local(async move {
-            let wallet_configs: Vec<monero_rust::WalletScanConfig> = wallets
+            // The networks were checked when the scan started; one that does not parse
+            // now stops the scan with the reason, as any other failure of a batch does.
+            let wallet_configs: Result<Vec<monero_rust::WalletScanConfig>, String> = wallets
                 .iter()
-                .map(|w| monero_rust::WalletScanConfig {
-                    mnemonic: w.seed.clone(),
-                    network: crate::error_codes::parse_core_network(&w.network)
-                        .expect("multi-wallet network was validated when scanning started"),
-                    lookahead: monero_rust::compute_lookahead(
-                        w.account_lookahead,
-                        w.subaddress_lookahead,
-                        w.accounts_to_scan.as_deref(),
-                    ),
-                    passphrase: w.passphrase.clone(),
+                .map(|w| {
+                    Ok(monero_rust::WalletScanConfig {
+                        mnemonic: w.seed.clone(),
+                        network: crate::error_codes::parse_core_network(&w.network)?,
+                        lookahead: monero_rust::compute_lookahead(
+                            w.account_lookahead,
+                            w.subaddress_lookahead,
+                            w.accounts_to_scan.as_deref(),
+                        ),
+                        passphrase: w.passphrase.clone(),
+                    })
                 })
                 .collect();
+            let wallet_configs = match wallet_configs {
+                Ok(configs) => configs,
+                Err(e) => {
+                    let err = crate::error_codes::ErrorResponse::from_string(&e);
+                    MultiWalletScanResponse {
+                        success: false,
+                        error: Some(e),
+                        error_code: Some(err.code),
+                        error_hint: err.hint,
+                        error_transient: Some(err.transient),
+                        block_height: batch_start_height,
+                        block_hash: String::new(),
+                        block_timestamp: 0,
+                        tx_count: 0,
+                        daemon_height: 0,
+                        spent_key_images: Vec::new(),
+                        spent_key_image_tx_hashes: Vec::new(),
+                        wallet_results: Vec::new(),
+                    }
+                    .send_signal_to_dart();
+
+                    let _ = self_addr.notify(StopScan).await;
+                    return;
+                }
+            };
 
             // 1. Take from prefetch slot or fetch fresh (with history for reorg detection)
             let fetched = match take_prefetch(scan_gen, batch_start_height) {
@@ -3054,22 +3098,22 @@ impl Notifiable<UpdateSpentStatus> for WalletActor {
         // Check if any tracked transaction is now fully confirmed
         for tx_id in &confirmed_tx_ids {
             let all_confirmed = core_state.pending_spends_for_tx(tx_id).is_empty();
-            if all_confirmed {
-                if let Some(new_status) = core_state.advance_tx_status(
+            if all_confirmed
+                && let Some(new_status) = core_state.advance_tx_status(
                     tx_id,
                     monero_rust::TxStatus::Confirmed { height: msg.height },
-                ) {
-                    let height = match new_status {
-                        monero_rust::TxStatus::Confirmed { height } => Some(*height),
-                        _ => None,
-                    };
-                    TransactionStatusUpdate {
-                        tx_id: tx_id.clone(),
-                        status: "confirmed".to_string(),
-                        confirmed_height: height,
-                    }
-                    .send_signal_to_dart();
+                )
+            {
+                let height = match new_status {
+                    monero_rust::TxStatus::Confirmed { height } => Some(*height),
+                    _ => None,
+                };
+                TransactionStatusUpdate {
+                    tx_id: tx_id.clone(),
+                    status: "confirmed".to_string(),
+                    confirmed_height: height,
                 }
+                .send_signal_to_dart();
             }
         }
 

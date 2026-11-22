@@ -1,3 +1,6 @@
+// The crate denies `unwrap` and `expect`; in a test a failed expectation should panic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 mod mock_scanner;
 
 use mock_scanner::{MockOutput, MockRpc};
@@ -132,6 +135,7 @@ async fn test_continuous_scan_progress_updates() {
     let last_update = progress_updates.last().unwrap();
     assert!(last_update.is_synced);
     assert_eq!(last_update.current, target_height);
+    assert_eq!(last_update.target, target_height);
 }
 
 #[tokio::test]
@@ -177,7 +181,7 @@ async fn test_continuous_scan_daemon_height_update() {
     let start_height = 1000;
 
     let mut current_height = start_height;
-    let mut initial_target = rpc.get_height().unwrap();
+    let initial_target = rpc.get_height().unwrap();
 
     // Scan first 50 blocks
     for _ in 0..50 {

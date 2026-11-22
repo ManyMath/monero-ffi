@@ -1,3 +1,6 @@
+// The crate denies `unwrap` and `expect`; in a test a failed expectation should panic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -56,13 +59,11 @@ impl MockRpc {
     }
 
     pub fn get_block(&self, height: u64) -> Result<MockBlock, String> {
-        if let Some(fail_height) = self.fail_at_height {
-            if height == fail_height {
-                return Err(format!(
-                    "Mock RPC: Failed to get block at height {}",
-                    height
-                ));
-            }
+        if self.fail_at_height == Some(height) {
+            return Err(format!(
+                "Mock RPC: Failed to get block at height {}",
+                height
+            ));
         }
 
         self.blocks
@@ -96,6 +97,9 @@ impl MockRpc {
     }
 }
 
+// The mock results keep the shape of a real scan result. Each test file that uses this
+// module reads the fields it needs, so some are unread in any one of them.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct MockOutput {
     pub tx_hash: String,
@@ -104,6 +108,7 @@ pub struct MockOutput {
     pub block_height: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct MockScanResult {
     pub block_height: u64,

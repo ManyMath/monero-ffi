@@ -330,9 +330,13 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .send(update);
         });
-        let persister =
-            SignalRingPersister::new(wallet_id, &hex::encode(&*key), &hex::encode(salt), outbox)
-                .expect("a persister");
+        let persister = SignalRingPersister::new(
+            wallet_id,
+            &hex::encode(key.as_slice()),
+            &hex::encode(salt),
+            outbox,
+        )
+        .expect("a persister");
         (persister, updates)
     }
 
@@ -443,7 +447,7 @@ mod tests {
         let (key, salt) = monero_rust::derive_key_fresh(PASSWORD).expect("a derived key");
         let persister = SignalRingPersister::new(
             "wallet-a",
-            &hex::encode(&*key),
+            &hex::encode(key.as_slice()),
             &hex::encode(salt),
             dart_outbox(),
         )

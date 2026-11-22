@@ -138,10 +138,10 @@ impl WalletStorage for BrowserStorage {
         keys.reserve(length.min(1000) as usize); // Reserve reasonable capacity
 
         for i in 0..length {
-            if let Ok(Some(key)) = storage.key(i) {
-                if let Some(stripped) = key.strip_prefix(&self.prefix) {
-                    keys.push(stripped.to_string());
-                }
+            if let Ok(Some(key)) = storage.key(i)
+                && let Some(stripped) = key.strip_prefix(&self.prefix)
+            {
+                keys.push(stripped.to_string());
             }
         }
 
@@ -245,7 +245,7 @@ impl WasmRpcClient {
             .ok_or_else(|| AbError::Network("Response is not a string".into()))?;
 
         // Check for HTTP errors before parsing JSON
-        if status < 200 || status >= 300 {
+        if !(200..300).contains(&status) {
             return Err(AbError::Rpc(format!(
                 "HTTP error {}: {} - Response: {}",
                 status, status_text, text

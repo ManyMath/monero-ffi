@@ -3,7 +3,7 @@
 //! - WASM: `web_sys::console::log_1` / `warn_1` / `error_1`
 //! - Native: `eprintln!`
 
-use log::{Level, LevelFilter, Log, Metadata, Record};
+use log::{LevelFilter, Log, Metadata, Record};
 
 struct ConsoleLogger;
 
@@ -24,6 +24,7 @@ impl Log for ConsoleLogger {
         );
         #[cfg(target_arch = "wasm32")]
         {
+            use log::Level;
             use wasm_bindgen::JsValue;
             match record.level() {
                 Level::Error => web_sys::console::error_1(&JsValue::from_str(&msg)),

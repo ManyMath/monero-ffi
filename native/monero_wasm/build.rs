@@ -6,7 +6,7 @@ fn main() {
         return;
     }
 
-    let crate_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let crate_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let out_dir = std::path::PathBuf::from(&crate_dir)
         .join("target")
         .join("bridge");

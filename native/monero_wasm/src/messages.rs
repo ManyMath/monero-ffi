@@ -1,17 +1,4 @@
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WalletState {
-    pub address: String,
-    pub current_height: u64,
-    pub daemon_height: u64,
-    pub confirmed_balance: u64,
-    pub unconfirmed_balance: u64,
-    pub seed: Option<String>,
-    pub network: Option<String>,
-    pub outputs: Vec<monero_rust::WalletOutput>,
-}
 
 #[derive(Debug, Clone)]
 pub struct BuildTransaction {

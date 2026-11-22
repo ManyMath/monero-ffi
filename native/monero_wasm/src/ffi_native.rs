@@ -76,6 +76,8 @@ pub(crate) fn send_rust_signal(signal_id: u32, data: &[u8]) {
 /// Returns null on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn hub_init(callback: RustSignalCallback, user_data: *mut c_void) -> *mut HubHandle {
+    crate::logging::init();
+
     if let Ok(mut guard) = GLOBAL_CALLBACK.lock() {
         *guard = Some(CallbackState {
             callback,
@@ -257,7 +259,7 @@ pub unsafe extern "C" fn hub_free_bytes(ptr: *mut u8, len: usize) {
         return;
     }
     // Reconstruct the Box<[u8]> that was leaked by alloc_rust_bytes.
-    let _ = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(ptr, len)) };
+    let _ = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) };
 }
 
 /// Allocate a byte buffer from a Vec and return (ptr, len) for FFI.

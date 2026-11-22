@@ -7,5 +7,6 @@ cd "$ROOT"
 
 cargo fmt -p monero-ffi-protocol -p monero_wasm -- --check
 cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p monero-ffi-protocol
 cargo test -p monero_wasm --lib

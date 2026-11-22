@@ -1,5 +1,9 @@
 //! WASM entry point for the Monero wallet extension.
 
+// The crate denies `unwrap` and `expect`: a wallet must not panic on input. A test is
+// the place where a failed expectation should panic, with the reason in the message.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod abstractions;
 mod actors;
 #[cfg(target_arch = "wasm32")]

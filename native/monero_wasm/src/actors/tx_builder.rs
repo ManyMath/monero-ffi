@@ -1,7 +1,21 @@
 use crate::error_codes::ErrorResponse;
 use crate::ffi_web::SendToDart;
-use crate::messages::*;
-use crate::signals::*;
+use crate::messages::{
+    AddPendingSpends, BroadcastSignedOffline, BroadcastTransaction, BuildSignedTxSet,
+    BuildTransaction, CreateUnsignedTx, ExportKeyImages, ExtractSignedTxSet, GetWalletData,
+    ImportKeyImages, InspectUnsignedTxSet, PendingSpendInfo, PreviewUnsignedTx, SignUnsignedTx,
+    SweepAll, UpdateOutputKeyImages,
+};
+use crate::signals::{
+    ChangeOutput, ExtractedSignedTransaction, KeyImagesExportedResponse, KeyImagesImportedResponse,
+    OutProofGeneratedResponse, Recipient, SignedOfflineTransaction, SignedTxSetBuiltResponse,
+    SignedTxSetExtractedResponse, SignedTxSetKeyImageEntry, TransactionBroadcastResponse,
+    TransactionCreatedResponse, TransactionDestinationPreview, TransactionSignedOfflineResponse,
+    TransactionSummaryPreview, UnsignedTransactionCreatedResponse,
+    UnsignedTransactionPreviewedResponse, UnsignedTxSetConstructionSummary,
+    UnsignedTxSetDestinationSummary, UnsignedTxSetInspectedResponse, UnsignedTxSetSourceRingEntry,
+    UnsignedTxSetSourceSummary, UnsignedTxSetTransferSummary,
+};
 use async_trait::async_trait;
 use messages::prelude::{Actor, Address, Context, Notifiable};
 use tokio::task::JoinSet;
@@ -713,27 +727,27 @@ async fn finish_relay(
             log::info!("Transaction broadcast successful!");
 
             // Only mutate wallet pending state when the transaction was actually relayed.
-            if !relayed.do_not_relay {
-                if let Some(mut wallet) = wallet_actor {
-                    // Build PendingSpendInfo by zipping key images with output hashes
-                    let spends: Vec<PendingSpendInfo> = relayed
-                        .spent_key_images
-                        .iter()
-                        .zip(relayed.spent_output_hashes.iter())
-                        .map(|(ki, oh)| PendingSpendInfo {
-                            key_image: ki.clone(),
-                            output_key: oh.clone(),
-                            amount: 0, // amount will be resolved from wallet state
-                        })
-                        .collect();
+            if !relayed.do_not_relay
+                && let Some(mut wallet) = wallet_actor
+            {
+                // Build PendingSpendInfo by zipping key images with output hashes
+                let spends: Vec<PendingSpendInfo> = relayed
+                    .spent_key_images
+                    .iter()
+                    .zip(relayed.spent_output_hashes.iter())
+                    .map(|(ki, oh)| PendingSpendInfo {
+                        key_image: ki.clone(),
+                        output_key: oh.clone(),
+                        amount: 0, // amount will be resolved from wallet state
+                    })
+                    .collect();
 
-                    let _ = wallet
-                        .notify(AddPendingSpends {
-                            tx_id: relayed.tx_id.clone(),
-                            spends,
-                        })
-                        .await;
-                }
+                let _ = wallet
+                    .notify(AddPendingSpends {
+                        tx_id: relayed.tx_id.clone(),
+                        spends,
+                    })
+                    .await;
             }
 
             TransactionBroadcastResponse {

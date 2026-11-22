@@ -26,7 +26,7 @@ impl From<monero_rust::DerivedKeys> for DerivedKeysJson {
                 .as_deref()
                 .map(hex::encode)
                 .unwrap_or_default(),
-            secret_view_key: hex::encode(&*keys.secret_view_key),
+            secret_view_key: hex::encode(keys.secret_view_key.as_slice()),
             public_spend_key: hex::encode(keys.public_spend_key),
             public_view_key: hex::encode(keys.public_view_key),
         }
