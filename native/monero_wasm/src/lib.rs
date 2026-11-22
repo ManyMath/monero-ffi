@@ -20,8 +20,10 @@ mod ring_storage;
 #[cfg(target_arch = "wasm32")]
 pub mod rpc_adapter;
 mod seed_format;
+/// The numeric id of every signal, for hosts that address signals by number: the
+/// native transport (`hub_send_dart_signal` and the callback) and the legacy facade.
 #[allow(dead_code)]
-pub(crate) mod signal_ids;
+pub mod signal_ids;
 mod signals;
 pub mod wallet2_facade;
 #[cfg(target_arch = "wasm32")]

@@ -66,6 +66,40 @@ else
     fi
 fi
 
+step "regtest end-to-end (send, sweep, restart, offline relay)"
+# A real send through the native transport against a private regtest daemon. The core's
+# script starts one on free ports, with its chain in a directory of this repository's
+# own, so no other daemon on the machine is involved. Only a daemon started here is
+# stopped here.
+REGTEST_NODE="$ROOT/../monero-rust/scripts/regtest-node.sh"
+if [ ! -f "$REGTEST_NODE" ]; then
+    echo "$REGTEST_NODE not found - skipping the regtest tier" >&2
+elif ! command -v "${MONEROD:-monerod}" >/dev/null 2>&1; then
+    echo "monerod not on PATH (set MONEROD to its location) - skipping the regtest tier" >&2
+elif ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+    echo "regtest-node.sh needs python3 and curl - skipping the regtest tier" >&2
+else
+    MONERO_REGTEST_DIR="${MONERO_REGTEST_DIR:-${TMPDIR:-/tmp}/monero-ffi-regtest}"
+    export MONERO_REGTEST_DIR
+    if sh "$REGTEST_NODE" status >/dev/null 2>&1; then
+        REGTEST_STARTED_HERE=""
+    else
+        REGTEST_STARTED_HERE="yes"
+    fi
+    if REGTEST_ENV="$(sh "$REGTEST_NODE" start)"; then
+        eval "$REGTEST_ENV"
+        if ! (cd "$ROOT" && cargo test -p monero_wasm --test regtest_e2e_test -- --nocapture); then
+            record_failure "regtest end-to-end"
+        fi
+        unset MONERO_REGTEST_RPC
+        if [ -n "$REGTEST_STARTED_HERE" ] && ! sh "$REGTEST_NODE" stop; then
+            record_failure "regtest daemon did not stop"
+        fi
+    else
+        record_failure "regtest daemon did not start"
+    fi
+fi
+
 step "signal generator tests"
 if ! (cd "$ROOT/native/codegen" && cargo test); then
     record_failure "signal generator tests"
