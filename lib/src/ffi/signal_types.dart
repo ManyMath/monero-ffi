@@ -815,6 +815,7 @@ class CreateTransactionRequest {
   final String passphrase;
   final int bip39AccountIndex;
   final bool subtractFee;
+  final int? sourceAccount;
   const CreateTransactionRequest({
     required this.nodeUrl,
     required this.seed,
@@ -824,6 +825,7 @@ class CreateTransactionRequest {
     this.passphrase = '',
     this.bip39AccountIndex = 0,
     this.subtractFee = false,
+    this.sourceAccount,
   });
 
   void sendSignalToRust() => _send('send_create_transaction_request', {
@@ -835,6 +837,7 @@ class CreateTransactionRequest {
     'passphrase': passphrase,
     'bip39_account_index': bip39AccountIndex,
     'subtract_fee': subtractFee,
+    if (sourceAccount != null) 'source_account': sourceAccount,
   });
 }
 
@@ -846,6 +849,8 @@ class SweepAllRequest {
   final List<String>? selectedOutputs;
   final String passphrase;
   final int bip39AccountIndex;
+  final int? sourceAccount;
+  final List<int>? subaddressIndices;
   const SweepAllRequest({
     required this.nodeUrl,
     required this.seed,
@@ -854,6 +859,8 @@ class SweepAllRequest {
     this.selectedOutputs,
     this.passphrase = '',
     this.bip39AccountIndex = 0,
+    this.sourceAccount,
+    this.subaddressIndices,
   });
 
   void sendSignalToRust() => _send('send_sweep_all_request', {
@@ -864,6 +871,8 @@ class SweepAllRequest {
     if (selectedOutputs != null) 'selected_outputs': selectedOutputs,
     'passphrase': passphrase,
     'bip39_account_index': bip39AccountIndex,
+    if (sourceAccount != null) 'source_account': sourceAccount,
+    if (subaddressIndices != null) 'subaddress_indices': subaddressIndices,
   });
 }
 
@@ -1339,6 +1348,7 @@ class CreateUnsignedTransactionRequest {
   final List<Recipient> recipients;
   final List<String>? selectedOutputs;
   final int? maxFeePerWeight;
+  final int? sourceAccount;
   const CreateUnsignedTransactionRequest({
     required this.nodeUrl,
     required this.viewKeyHex,
@@ -1347,6 +1357,7 @@ class CreateUnsignedTransactionRequest {
     required this.recipients,
     this.selectedOutputs,
     this.maxFeePerWeight,
+    this.sourceAccount,
   });
 
   void sendSignalToRust() => _send('send_create_unsigned_transaction_request', {
@@ -1357,6 +1368,7 @@ class CreateUnsignedTransactionRequest {
     'recipients': recipients.map((e) => e.toJson()).toList(),
     if (selectedOutputs != null) 'selected_outputs': selectedOutputs,
     if (maxFeePerWeight != null) 'max_fee_per_weight': maxFeePerWeight,
+    if (sourceAccount != null) 'source_account': sourceAccount,
   });
 }
 

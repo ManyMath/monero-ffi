@@ -387,7 +387,7 @@ impl WalletActor {
     /// How far this wallet believes it has scanned. A reorg rolls it back, so applying one
     /// wallet's reorg to another rewinds a wallet that never saw that fork.
     pub(crate) async fn current_height_for_test(&self) -> u64 {
-        self.core_state.lock().await.current_height
+        self.core_state.lock().await.chain_height()
     }
 
     pub(crate) async fn block_hash_for_test(&self, height: u64) -> Option<String> {
@@ -1809,7 +1809,9 @@ impl Notifiable<RestoreOutputs> for WalletActor {
             None => Ok(()),
         };
         core_state.daemon_height = msg.daemon_height;
-        core_state.current_height = msg.current_height;
+        // `current_height` on the wire is where scanning resumes, as the scan reports it:
+        // one past the last block scanned. The core keeps the last block scanned.
+        core_state.current_height = msg.current_height.saturating_sub(1);
         core_state.replace_outputs(msg.outputs);
 
         if let Some(json) = msg.block_hashes_json {
@@ -2045,6 +2047,9 @@ impl Notifiable<StoreOutputs> for WalletActor {
         warn_of_ring_conflicts(&mut core_state);
         for (height, hash) in msg.block_hashes {
             core_state.record_block_hash(height, hash);
+            // The wallet's own height: what an output's unlock is measured against. It
+            // moves with every block scanned, not only with the ones that paid it.
+            core_state.current_height = core_state.current_height.max(height);
         }
         core_state.block_hashes.compact();
         self.persist_rings_soon(&core_state);
@@ -2057,6 +2062,7 @@ impl Notifiable<RecordBlockHashes> for WalletActor {
         let mut core_state = self.core_state.lock().await;
         for (height, hash) in msg.block_hashes {
             core_state.record_block_hash(height, hash);
+            core_state.current_height = core_state.current_height.max(height);
         }
         core_state.block_hashes.compact();
         if msg.daemon_height > core_state.daemon_height {
@@ -2075,7 +2081,6 @@ impl Handler<GetWalletData> for WalletActor {
             seed: self.seed.as_deref().map(String::from),
             network: self.network.clone(),
             outputs: core_state.outputs().to_vec(),
-            pending_key_images: core_state.pending_key_images(),
         }
     }
 }
@@ -3134,6 +3139,7 @@ impl Notifiable<HandleReorg> for WalletActor {
                 warn_of_ring_conflicts(&mut core_state);
                 for (h, hash) in &processed.block_hashes {
                     core_state.record_block_hash(*h, *hash);
+                    core_state.current_height = core_state.current_height.max(*h);
                 }
                 core_state.block_hashes.compact();
                 if !processed.spent_key_images.is_empty() {

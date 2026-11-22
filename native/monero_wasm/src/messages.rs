@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +24,8 @@ pub struct BuildTransaction {
     pub network: String,
     pub recipients: Vec<(String, u64)>, // (address, amount) pairs
     pub selected_outputs: Option<Vec<String>>, // "txHash:outputIndex" keys for coin control
+    /// The account to spend from; see `core_rpc::source_account`.
+    pub source_account: Option<u32>,
     pub subtract_fee: bool,
 }
 
@@ -35,7 +36,11 @@ pub struct SweepAll {
     pub passphrase: String,
     pub network: String,
     pub destination_address: String,
-    pub selected_outputs: Option<Vec<String>>, // "txHash:outputIndex" keys to sweep (for account filtering)
+    pub selected_outputs: Option<Vec<String>>, // "txHash:outputIndex" keys to sweep
+    pub source_account: Option<u32>,
+    /// The subaddresses of the account to sweep, when no outputs are selected. `None`
+    /// sweeps all of them.
+    pub subaddress_indices: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +53,6 @@ pub struct WalletData {
     #[allow(dead_code)]
     pub network: Option<String>,
     pub outputs: Vec<monero_rust::WalletOutput>,
-    pub pending_key_images: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +217,7 @@ pub struct CreateUnsignedTx {
     pub network: String,
     pub recipients: Vec<(String, u64)>,
     pub selected_outputs: Option<Vec<String>>,
+    pub source_account: Option<u32>,
     pub max_fee_per_weight: Option<u64>,
 }
 

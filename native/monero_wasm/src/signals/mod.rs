@@ -57,32 +57,62 @@ pub struct BalanceResponse {
     pub pending_spend: u64,
 }
 
+/// Build and sign a send from the wallet loaded with `RestoreWalletDataRequest`.
+///
+/// Inputs are chosen as wallet2 chooses them, at the fee the node quotes for the
+/// wallet's own chain height. An output counts as unlocked by the height the wallet has
+/// scanned to (`RestoreWalletDataRequest.current_height` and the scans since), never by
+/// the height the node claims, so a wallet that is behind sees less to spend. All inputs
+/// come from one account, and the change returns to it.
 #[derive(Deserialize)]
 pub struct CreateTransactionRequest {
     pub node_url: String,
     pub seed: String,
     pub network: String,
     pub recipients: Vec<Recipient>,
-    pub selected_outputs: Option<Vec<String>>, // "txHash:outputIndex" keys for coin control
+    /// "txHash:outputIndex" keys for coin control: spend exactly these outputs. They
+    /// must all be in one account.
+    pub selected_outputs: Option<Vec<String>>,
     #[serde(default)]
     pub passphrase: String,
     #[serde(default)]
     pub bip39_account_index: u32,
+    /// Take the fee out of the amounts. With one recipient this sends everything the
+    /// account (or the selection) holds and ignores the amount given.
     #[serde(default)]
     pub subtract_fee: bool,
+    /// The account to spend from. Absent, it is the account of `selected_outputs`, or
+    /// account 0 when nothing is selected.
+    #[serde(default)]
+    pub source_account: Option<u32>,
 }
 
+/// Sweep one account to an address, in one transaction.
+///
+/// Without `selected_outputs` this sends every unlocked output of the account that is
+/// worth its own fee, from all its subaddresses or from those in `subaddress_indices`.
+/// Sweeping several subaddresses together links them on chain. A sweep too large for
+/// one transaction is refused; sweep fewer outputs at a time.
 #[derive(Deserialize)]
 pub struct SweepAllRequest {
     pub node_url: String,
     pub seed: String,
     pub network: String,
     pub destination_address: String,
-    pub selected_outputs: Option<Vec<String>>, // "txHash:outputIndex" keys to sweep (for account filtering)
+    /// "txHash:outputIndex" keys: sweep exactly these outputs. They must all be in one
+    /// account.
+    pub selected_outputs: Option<Vec<String>>,
     #[serde(default)]
     pub passphrase: String,
     #[serde(default)]
     pub bip39_account_index: u32,
+    /// The account to sweep. Absent, it is the account of `selected_outputs`, or
+    /// account 0 when nothing is selected.
+    #[serde(default)]
+    pub source_account: Option<u32>,
+    /// With no `selected_outputs`: sweep only these subaddresses of the account.
+    #[serde(default)]
+    pub subaddress_indices: Option<Vec<u32>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -684,6 +714,9 @@ pub struct RestoreWalletDataRequest {
     pub network: String,
     pub outputs: Vec<OwnedOutput>,
     pub daemon_height: u64,
+    /// The height the wallet has scanned to: where scanning resumes, one past the last
+    /// block scanned, as `SyncProgressResponse.current_height` reports it. Outputs
+    /// unlock for spending by this height, not by `daemon_height`.
     pub current_height: u64,
     #[serde(default)]
     pub block_hashes_json: Option<String>,
@@ -803,6 +836,9 @@ pub struct CreateUnsignedTransactionRequest {
     pub selected_outputs: Option<Vec<String>>,
     #[serde(default)]
     pub max_fee_per_weight: Option<u64>,
+    /// The account to spend from, as in `CreateTransactionRequest`.
+    #[serde(default)]
+    pub source_account: Option<u32>,
 }
 
 /// Ask what an unsigned transaction would pay, without signing it.
@@ -2253,6 +2289,50 @@ mod tests {
         assert_eq!(req.account_lookahead, 5);
         assert_eq!(req.subaddress_lookahead, 10);
         assert_eq!(req.accounts_to_scan, Some(vec![0, 1, 2]));
+    }
+
+    /// Requests written before the account fields existed still parse, and mean what
+    /// they meant where they can: account 0, or the account of the selection.
+    #[test]
+    fn send_requests_take_an_optional_source_account() {
+        let send: CreateTransactionRequest = serde_json::from_str(
+            r#"{"node_url":"http://n","seed":"s","network":"mainnet","recipients":[],
+                "selected_outputs":null}"#,
+        )
+        .expect("deserialize");
+        assert_eq!(send.source_account, None);
+
+        let send: CreateTransactionRequest = serde_json::from_str(
+            r#"{"node_url":"http://n","seed":"s","network":"mainnet","recipients":[],
+                "selected_outputs":null,"source_account":2}"#,
+        )
+        .expect("deserialize");
+        assert_eq!(send.source_account, Some(2));
+
+        let sweep: SweepAllRequest = serde_json::from_str(
+            r#"{"node_url":"http://n","seed":"s","network":"mainnet",
+                "destination_address":"4dest","selected_outputs":null,
+                "source_account":1,"subaddress_indices":[0,3]}"#,
+        )
+        .expect("deserialize");
+        assert_eq!(sweep.source_account, Some(1));
+        assert_eq!(sweep.subaddress_indices, Some(vec![0, 3]));
+
+        let sweep: SweepAllRequest = serde_json::from_str(
+            r#"{"node_url":"http://n","seed":"s","network":"mainnet",
+                "destination_address":"4dest","selected_outputs":null}"#,
+        )
+        .expect("deserialize");
+        assert_eq!(sweep.source_account, None);
+        assert_eq!(sweep.subaddress_indices, None);
+
+        let unsigned: CreateUnsignedTransactionRequest = serde_json::from_str(
+            r#"{"node_url":"http://n","view_key_hex":"v","pub_spend_key_hex":"p",
+                "network":"mainnet","recipients":[],"selected_outputs":null,
+                "source_account":4}"#,
+        )
+        .expect("deserialize");
+        assert_eq!(unsigned.source_account, Some(4));
     }
 
     #[test]

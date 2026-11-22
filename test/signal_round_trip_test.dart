@@ -408,6 +408,45 @@ void main() {
     });
   });
 
+  group('DartSignal: source account and sweep subaddresses', () {
+    test('CreateTransactionRequest can name the account to spend from', () {
+      const req = CreateTransactionRequest(
+        nodeUrl: 'http://node:38081',
+        seed: 'seed words',
+        network: 'stagenet',
+        recipients: [Recipient(address: '5dest', amount: 1000)],
+        sourceAccount: 2,
+      );
+      expect(req.sourceAccount, 2);
+      expect(req.selectedOutputs, isNull);
+    });
+
+    test('SweepAllRequest can name the account and its subaddresses', () {
+      const req = SweepAllRequest(
+        nodeUrl: 'http://node:38081',
+        seed: 'seed words',
+        network: 'stagenet',
+        destinationAddress: '5dest',
+        sourceAccount: 1,
+        subaddressIndices: [0, 3],
+      );
+      expect(req.sourceAccount, 1);
+      expect(req.subaddressIndices, [0, 3]);
+    });
+
+    test('CreateUnsignedTransactionRequest can name the account', () {
+      const req = CreateUnsignedTransactionRequest(
+        nodeUrl: 'http://node:38081',
+        viewKeyHex: 'aabb',
+        pubSpendKeyHex: 'ccdd',
+        network: 'stagenet',
+        recipients: [Recipient(address: '5dest', amount: 1000)],
+        sourceAccount: 4,
+      );
+      expect(req.sourceAccount, 4);
+    });
+  });
+
   group('DartSignal: StartContinuousScanRequest', () {
     test('with accountsToScan', () {
       final req = StartContinuousScanRequest(

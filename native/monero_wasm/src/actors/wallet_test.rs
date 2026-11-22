@@ -1821,3 +1821,90 @@ async fn a_batch_for_another_wallet_does_not_join_the_held_wallets_state() {
         "wallet B's ring was sent to wallet A's storage"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The wallet's own height
+// ---------------------------------------------------------------------------
+//
+// An output unlocks by the height the wallet itself has scanned to, never by a height
+// the node claims. So that height has to be right: it is what a load says it is, and it
+// moves with every block scanned, whether or not the block paid the wallet.
+
+/// A load hands over where scanning resumes, one past the last block scanned, which is
+/// the wallet's chain height.
+#[tokio::test]
+async fn a_load_sets_the_height_the_wallet_has_scanned_to() {
+    let ctx = Context::new();
+    let mut wallet = WalletActor::new(ctx.address());
+    let test_ctx = Context::new();
+    wallet
+        .notify(restore_at_height(BIP39_SEED, vec![], 8_010), &test_ctx)
+        .await;
+    let state = wallet.shared_state();
+    let state = state.lock().await;
+    assert_eq!(state.chain_height(), 8_010);
+    assert_eq!(state.current_height, 8_009, "the last block scanned");
+}
+
+/// Blocks that held nothing for the wallet still move its height, or an output would
+/// never unlock while the wallet scans empty blocks.
+#[tokio::test]
+async fn scanning_blocks_without_outputs_moves_the_wallets_height() {
+    let ctx = Context::new();
+    let mut wallet = WalletActor::new(ctx.address());
+    let test_ctx = Context::new();
+    let output = make_test_output("old", 0, 1_000, 100);
+    wallet
+        .notify(restore_at_height(BIP39_SEED, vec![output], 101), &test_ctx)
+        .await;
+    {
+        let state = wallet.shared_state();
+        let state = state.lock().await;
+        assert!(
+            state.spendable_outputs().is_empty(),
+            "an output one block deep is locked"
+        );
+    }
+
+    wallet
+        .notify(
+            StoreOutputs {
+                block_hashes: (101..=120)
+                    .map(|height| (height, block_id(&format!("bh_{height}"))))
+                    .collect(),
+                // The node's claim is far ahead and must not count.
+                daemon_height: 9_000,
+                ..store(BIP39_SEED, vec![], hydration_seq())
+            },
+            &test_ctx,
+        )
+        .await;
+
+    let state = wallet.shared_state();
+    let state = state.lock().await;
+    assert_eq!(state.current_height, 120);
+    assert_eq!(
+        state.spendable_outputs().len(),
+        1,
+        "twenty blocks on, the output is unlocked by the wallet's own height"
+    );
+}
+
+/// The other direction: a node claiming a great height does not unlock anything.
+#[tokio::test]
+async fn the_nodes_claimed_height_unlocks_nothing() {
+    let ctx = Context::new();
+    let mut wallet = WalletActor::new(ctx.address());
+    let test_ctx = Context::new();
+    let output = make_test_output("young", 0, 1_000, 100);
+    let mut load = restore_at_height(BIP39_SEED, vec![output], 101);
+    load.daemon_height = 1_000_000;
+    wallet.notify(load, &test_ctx).await;
+    wallet
+        .notify(SetDaemonHeight { height: 2_000_000 }, &test_ctx)
+        .await;
+
+    let state = wallet.shared_state();
+    let state = state.lock().await;
+    assert!(state.spendable_outputs().is_empty());
+}
