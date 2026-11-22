@@ -1366,6 +1366,32 @@ pub struct BroadcastSignedOfflineTransactionRequest {
     pub do_not_relay: bool,
 }
 
+/// A ring the chain showed for one of the wallet's own spends that differs from the
+/// ring the wallet recorded for it.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct RingConflict {
+    pub key_image: String,
+    /// The global output indexes of the ring the wallet recorded and keeps. If no ring
+    /// was recorded yet, the set of outputs it had asked the daemon about.
+    pub recorded_ring: Vec<u64>,
+    /// The global output indexes of the ring seen on chain.
+    pub seen_ring: Vec<u64>,
+}
+
+/// Sent, unasked, when a scan or a load finds rings on chain that differ from the ones
+/// recorded for the same key images.
+///
+/// It means the output was spent with a ring this wallet did not choose: by another
+/// copy of the wallet that does not share its ring database, or in blocks a node made
+/// up. The wallet keeps its recorded ring, since a node can lie, so nothing changes by
+/// itself. It is worth showing: two rings for one output narrow down which member is
+/// real, and a second device spending from the same seed is something a user should
+/// know about.
+#[derive(Serialize)]
+pub struct RingConflictDetectedResponse {
+    pub conflicts: Vec<RingConflict>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2394,6 +2420,26 @@ mod tests {
         assert_eq!(req.signed.change_outputs[0].key_image, "cki");
         assert_eq!(req.spent_output_hashes, vec!["h:0"]);
         assert!(!req.do_not_relay);
+    }
+
+    #[test]
+    fn ring_conflict_detected_response_serialize() {
+        let json = round_trip(&RingConflictDetectedResponse {
+            conflicts: vec![RingConflict {
+                key_image: "ki".into(),
+                recorded_ring: vec![5, 7, 16],
+                seen_ring: vec![10, 40, 45],
+            }],
+        });
+        assert_eq!(json["conflicts"][0]["key_image"], "ki");
+        assert_eq!(
+            json["conflicts"][0]["recorded_ring"],
+            serde_json::json!([5, 7, 16])
+        );
+        assert_eq!(
+            json["conflicts"][0]["seen_ring"],
+            serde_json::json!([10, 40, 45])
+        );
     }
 
     #[test]

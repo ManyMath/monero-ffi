@@ -96,6 +96,7 @@ pub const UR_DECODE_PROGRESS_RESPONSE: u32 = 140;
 pub const UR_DECODE_COMPLETE_RESPONSE: u32 = 141;
 pub const WALLET_DATA_RESTORED_RESPONSE: u32 = 142;
 pub const STORE_RING_DATABASE_UPDATE: u32 = 143;
+pub const RING_CONFLICT_DETECTED_RESPONSE: u32 = 144;
 
 /// Maps a RustSignal type name to its numeric ID.
 #[cfg(not(target_arch = "wasm32"))]
@@ -144,6 +145,7 @@ pub(crate) fn rust_signal_id_for_name(name: &str) -> u32 {
         "UrDecodeCompleteResponse" => UR_DECODE_COMPLETE_RESPONSE,
         "WalletDataRestoredResponse" => WALLET_DATA_RESTORED_RESPONSE,
         "StoreRingDatabaseUpdate" => STORE_RING_DATABASE_UPDATE,
+        "RingConflictDetectedResponse" => RING_CONFLICT_DETECTED_RESPONSE,
         _ => {
             eprintln!("unknown RustSignal type name: {name}");
             0

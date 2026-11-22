@@ -83,18 +83,39 @@ fn block_id(height: u64, hash_hex: &str) -> Option<(u64, monero_rust::BlockId)> 
         .map(|id| (height, id))
 }
 
-/// Say so when the chain showed a ring for one of the wallet's spends that differs from
-/// the one recorded for it. The core keeps the recorded ring, since a node can make
-/// blocks up; this only keeps the disagreement from passing unnoticed. No key images:
-/// the log is not the place for them.
-fn warn_of_ring_conflicts(core_state: &mut monero_rust::WalletState) {
+/// The rings the chain showed for the wallet's own spends that differ from the ones
+/// recorded for them, since this was last asked, as the signal that tells Dart.
+///
+/// The core keeps the recorded ring, since a node can make blocks up; this keeps the
+/// disagreement from passing unnoticed. The log gets the count and no key images.
+pub(crate) fn ring_conflicts_seen(
+    core_state: &mut monero_rust::WalletState,
+) -> Option<RingConflictDetectedResponse> {
     let conflicts = core_state.take_ring_conflicts();
-    if !conflicts.is_empty() {
-        log::warn!(
-            "[Rings] {} ring(s) seen on chain differ from the ones recorded for the same \
-             spends; the recorded rings are kept",
-            conflicts.len()
-        );
+    if conflicts.is_empty() {
+        return None;
+    }
+    log::warn!(
+        "[Rings] {} ring(s) seen on chain differ from the ones recorded for the same \
+         spends; the recorded rings are kept",
+        conflicts.len()
+    );
+    Some(RingConflictDetectedResponse {
+        conflicts: conflicts
+            .into_iter()
+            .map(|conflict| RingConflict {
+                key_image: conflict.key_image,
+                recorded_ring: conflict.recorded,
+                seen_ring: conflict.seen,
+            })
+            .collect(),
+    })
+}
+
+/// Tell Dart about ring conflicts, if a scan or a load found any.
+fn report_ring_conflicts(core_state: &mut monero_rust::WalletState) {
+    if let Some(conflicts) = ring_conflicts_seen(core_state) {
+        conflicts.send_signal_to_dart();
     }
 }
 
@@ -1851,6 +1872,9 @@ impl Notifiable<RestoreOutputs> for WalletActor {
             }
         }
 
+        // A load can find them too: rings learned from the chain before the stored ones
+        // were loaded.
+        report_ring_conflicts(&mut core_state);
         let rings_to_store = core_state.has_rings_to_store();
         drop(core_state);
 
@@ -2044,7 +2068,7 @@ impl Notifiable<StoreOutputs> for WalletActor {
         let (spent_key_images, spent_rings): (Vec<String>, Vec<Vec<u64>>) =
             msg.spent_rings.into_iter().unzip();
         core_state.learn_spent_rings(&spent_key_images, &spent_rings);
-        warn_of_ring_conflicts(&mut core_state);
+        report_ring_conflicts(&mut core_state);
         for (height, hash) in msg.block_hashes {
             core_state.record_block_hash(height, hash);
             // The wallet's own height: what an output's unlock is measured against. It
@@ -3136,7 +3160,7 @@ impl Notifiable<HandleReorg> for WalletActor {
                 let (spent_key_images, spent_rings): (Vec<String>, Vec<Vec<u64>>) =
                     spent_rings_of(&new_blocks).into_iter().unzip();
                 core_state.learn_spent_rings(&spent_key_images, &spent_rings);
-                warn_of_ring_conflicts(&mut core_state);
+                report_ring_conflicts(&mut core_state);
                 for (h, hash) in &processed.block_hashes {
                     core_state.record_block_hash(*h, *hash);
                     core_state.current_height = core_state.current_height.max(*h);
@@ -3184,7 +3208,7 @@ impl Notifiable<HandleReorg> for WalletActor {
             Ok(monero_rust::ScanBatchOutcome::Normal(_)) => {
                 // False alarm; hash comparison in spawn_local was wrong.
                 // Continue scanning normally. The core has learned the batch's rings.
-                warn_of_ring_conflicts(&mut core_state);
+                report_ring_conflicts(&mut core_state);
                 self.persist_rings_soon(&core_state);
                 drop(core_state);
                 let mut self_addr = ctx.address();

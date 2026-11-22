@@ -262,6 +262,7 @@ impl_send_to_dart! {
     UrDecodeCompleteResponse => "UrDecodeCompleteResponse",
     WalletDataRestoredResponse => "WalletDataRestoredResponse",
     StoreRingDatabaseUpdate => "StoreRingDatabaseUpdate",
+    RingConflictDetectedResponse => "RingConflictDetectedResponse",
 }
 
 // ---------------------------------------------------------------------------

@@ -1908,3 +1908,58 @@ async fn the_nodes_claimed_height_unlocks_nothing() {
     let state = state.lock().await;
     assert!(state.spendable_outputs().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// A ring on chain that is not the recorded one is reported
+// ---------------------------------------------------------------------------
+
+/// A scan that sees one of the wallet's outputs spent with a ring other than the one
+/// recorded for it keeps the recorded ring and says which key image, with both rings.
+#[tokio::test]
+async fn a_ring_on_chain_that_differs_from_the_recorded_one_is_reported() {
+    let (mut wallet, updates) = wallet_with_ring_outbox();
+    let test_ctx = Context::new();
+    let output = make_test_output("spent_twice", 0, 1_000, 100);
+    wallet
+        .notify(
+            restore_with_rings(
+                BIP39_SEED,
+                vec![output.clone()],
+                Some(ring_storage("wallet-a", None)),
+            ),
+            &test_ctx,
+        )
+        .await;
+    spend_and_store(&wallet, &updates, &output, &[5, 2, 9]).await;
+
+    let state = wallet.shared_state();
+    {
+        let mut state = state.lock().await;
+        assert!(
+            crate::actors::wallet::ring_conflicts_seen(&mut state).is_none(),
+            "nothing to report yet"
+        );
+        // What a batch does with the spends it saw: the same ring, then another one.
+        state.learn_spent_rings(std::slice::from_ref(&output.key_image), &[vec![5, 2, 9]]);
+        assert!(crate::actors::wallet::ring_conflicts_seen(&mut state).is_none());
+        state.learn_spent_rings(std::slice::from_ref(&output.key_image), &[vec![10, 30, 5]]);
+
+        let report = crate::actors::wallet::ring_conflicts_seen(&mut state)
+            .expect("the other ring is reported");
+        assert_eq!(report.conflicts.len(), 1);
+        let conflict = &report.conflicts[0];
+        assert_eq!(conflict.key_image, output.key_image);
+        assert_eq!(conflict.recorded_ring, vec![5, 7, 16]);
+        assert_eq!(conflict.seen_ring, vec![10, 40, 45]);
+
+        assert_eq!(
+            state.ring_database().ring(&output.key_image),
+            Some(&ring(&[5, 2, 9])),
+            "the recorded ring is kept"
+        );
+        assert!(
+            crate::actors::wallet::ring_conflicts_seen(&mut state).is_none(),
+            "a conflict is reported once"
+        );
+    }
+}

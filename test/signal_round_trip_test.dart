@@ -1126,6 +1126,29 @@ void main() {
     });
   });
 
+  group('RustSignal: RingConflictDetectedResponse', () {
+    test('names the key image and both rings', () {
+      final json = jsonDecode(
+        jsonEncode({
+          'conflicts': [
+            {
+              'key_image': 'ki1',
+              'recorded_ring': [5, 7, 16],
+              'seen_ring': [10, 40, 45],
+            },
+          ],
+        }),
+      );
+      final resp = RingConflictDetectedResponse.fromJson(
+        json as Map<String, dynamic>,
+      );
+      expect(resp.conflicts, hasLength(1));
+      expect(resp.conflicts[0].keyImage, 'ki1');
+      expect(resp.conflicts[0].recordedRing, [5, 7, 16]);
+      expect(resp.conflicts[0].seenRing, [10, 40, 45]);
+    });
+  });
+
   group('RustSignal: ReorgDetectedResponse', () {
     test('all fields', () {
       final json = {

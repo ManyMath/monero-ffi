@@ -774,6 +774,30 @@ class UnsignedTxSetTransferSummary {
       );
 }
 
+class RingConflict {
+  final String keyImage;
+  final List<int> recordedRing;
+  final List<int> seenRing;
+
+  const RingConflict({
+    required this.keyImage,
+    required this.recordedRing,
+    required this.seenRing,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'key_image': keyImage,
+    'recorded_ring': recordedRing,
+    'seen_ring': seenRing,
+  };
+
+  factory RingConflict.fromJson(Map<String, dynamic> json) => RingConflict(
+    keyImage: json['key_image'] as String,
+    recordedRing: (json['recorded_ring'] as List).cast<int>(),
+    seenRing: (json['seen_ring'] as List).cast<int>(),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Helper: send a DartSignal to the worker
 // ---------------------------------------------------------------------------
@@ -1665,7 +1689,7 @@ class BroadcastSignedOfflineTransactionRequest {
 }
 
 // ---------------------------------------------------------------------------
-// RustSignal types (Rust -> Dart, 43 total)
+// RustSignal types (Rust -> Dart, 44 total)
 // Each has fromJson() and a static stream getter.
 // ---------------------------------------------------------------------------
 
@@ -3150,4 +3174,21 @@ class StoreRingDatabaseUpdate {
   static Stream<StoreRingDatabaseUpdate> get stream => signalSender
       .onRawSignal('StoreRingDatabaseUpdate')
       .map(StoreRingDatabaseUpdate.fromJson);
+}
+
+class RingConflictDetectedResponse {
+  final List<RingConflict> conflicts;
+
+  const RingConflictDetectedResponse({required this.conflicts});
+
+  factory RingConflictDetectedResponse.fromJson(Map<String, dynamic> json) =>
+      RingConflictDetectedResponse(
+        conflicts: (json['conflicts'] as List)
+            .map((e) => RingConflict.fromJson(e as Map<String, dynamic>))
+            .toList(),
+      );
+
+  static Stream<RingConflictDetectedResponse> get stream => signalSender
+      .onRawSignal('RingConflictDetectedResponse')
+      .map(RingConflictDetectedResponse.fromJson);
 }
