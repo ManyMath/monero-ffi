@@ -447,6 +447,40 @@ pub(crate) async fn broadcast_transaction(
     .await
 }
 
+/// Relay an offline signer's answer to `unsigned_tx_hex`. The core checks the signed
+/// transaction against that request first, with the wallet's view key and public spend
+/// key, and refuses anything that is not what was asked for; then it relays as
+/// `broadcast_transaction` does.
+pub(crate) async fn broadcast_offline_signed_transaction(
+    node_url: &str,
+    unsigned_tx_hex: &str,
+    signed: &monero_rust::native::OfflineSignResult,
+    view_key_hex: &str,
+    pub_spend_key_hex: &str,
+    wallet_state: &mut monero_rust::WalletState,
+    do_not_relay: bool,
+) -> Result<(), String> {
+    let rpc = node_rpc(node_url)?;
+    // Only the request's bytes matter to the check; the rest of the build result is
+    // what the builder told this wallet at the time.
+    let request = monero_rust::native::UnsignedTransactionResult {
+        unsigned_tx_hex: unsigned_tx_hex.to_string(),
+        fee: signed.fee,
+        recipients: Vec::new(),
+        input_rings: Vec::new(),
+    };
+    monero_rust::native::broadcast_offline_signed_transaction_with_rpc(
+        &rpc,
+        &request,
+        signed,
+        view_key_hex,
+        pub_spend_key_hex,
+        wallet_state,
+        do_not_relay,
+    )
+    .await
+}
+
 /// Build an unsigned send from prepared inputs, for an offline signer. As for
 /// `create_transaction`, `add_inputs` lets the core add the inputs kept in reserve.
 #[allow(clippy::too_many_arguments)]

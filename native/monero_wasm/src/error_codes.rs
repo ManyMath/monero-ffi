@@ -238,6 +238,12 @@ impl ErrorResponse {
                 .with_hint("Check your network connection and node URL")
                 .transient();
         }
+        if lower.contains("refusing to relay") {
+            return Self::new(ERR_TX_NOT_AS_REQUESTED, message).with_hint(
+                "The signed transaction is not the one this wallet asked the signer to sign, \
+                 so it was not sent. Build the request again and have it signed afresh",
+            );
+        }
         if lower.contains("no spendable outputs")
             || lower.contains("no selected outputs")
             || lower.contains("no confirmed outputs")
@@ -266,6 +272,7 @@ pub(crate) const ERR_DECRYPTION: u32 = 1104;
 pub(crate) const ERR_RING_STORAGE: u32 = 1105;
 pub(crate) const ERR_TX_BUILD_FAILED: u32 = 1200;
 pub(crate) const ERR_TX_DOUBLE_SPEND: u32 = 1202;
+pub(crate) const ERR_TX_NOT_AS_REQUESTED: u32 = 1203;
 pub(crate) const ERR_RPC_CONNECTION: u32 = 2000;
 pub(crate) const ERR_RPC_MAINNET_HTTP_NOT_ALLOWED: u32 = 2008;
 pub(crate) const ERR_SEED_INVALID_LENGTH: u32 = 3000;
@@ -465,6 +472,23 @@ mod tests {
         );
         assert_eq!(not_stored.code, ERR_RING_STORAGE);
         assert!(not_stored.transient, "storing again is worth another try");
+    }
+
+    /// A signed transaction that is not what was asked for is refused for good, however
+    /// the reason reads: no retry sends it.
+    #[test]
+    fn classifies_a_refused_relay() {
+        for message in [
+            "Broadcast failed: Refusing to relay: signed transaction does not pay the \
+             requested destinations",
+            "Broadcast failed: Refusing to relay: the signer returned 2 transactions for one \
+             unsigned transaction",
+        ] {
+            let error = ErrorResponse::from_string(message);
+            assert_eq!(error.code, ERR_TX_NOT_AS_REQUESTED, "{message}");
+            assert!(!error.transient);
+            assert!(error.hint.is_some());
+        }
     }
 
     #[test]

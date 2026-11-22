@@ -949,7 +949,10 @@ pub struct UnsignedTransactionCreatedResponse {
     pub recipients: Vec<Recipient>,
 }
 
-#[derive(Serialize)]
+/// One transaction an offline signer produced, with what the online wallet needs to
+/// check and relay it. It crosses both ways: out in `TransactionSignedOfflineResponse`,
+/// and back in `BroadcastSignedOfflineTransactionRequest`.
+#[derive(Serialize, Deserialize)]
 pub struct SignedOfflineTransaction {
     pub tx_id: String,
     pub tx_blob: String,
@@ -1282,9 +1285,7 @@ pub struct UrDecodeCompleteResponse {
     pub ur_type: String,
 }
 
-// --- Wallet hydration and ring storage ---
-//
-// Declared last so the numeric ids of the signals above do not move.
+// --- Declared last so the numeric ids of the signals above do not move ---
 
 /// The answer to `RestoreWalletDataRequest`, sent once the wallet is loaded and any ring
 /// database write the load called for has been answered. A success means the blob Dart
@@ -1333,6 +1334,36 @@ pub struct RingDatabaseStoredRequest {
     pub success: bool,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// Relay a transaction an offline signer returned, after checking it against the
+/// request it was asked to sign. Answered with `TransactionBroadcastResponse`.
+///
+/// The signer is another device, and what comes back from it is checked before it is
+/// trusted: the transaction must spend the inputs of the request, with the rings the
+/// request chose, pay its destinations their amounts, return the change to this wallet
+/// and pay the fee the request allows. Anything else is refused and nothing is sent.
+/// This is for a transaction built with `CreateUnsignedTransactionRequest`; one built
+/// and signed online goes through `BroadcastTransactionRequest`.
+#[derive(Deserialize)]
+pub struct BroadcastSignedOfflineTransactionRequest {
+    pub node_url: String,
+    /// `UnsignedTransactionCreatedResponse.unsigned_tx_hex`: what this wallet asked the
+    /// signer to sign, as this wallet kept it, not as the signer returns it.
+    pub unsigned_tx_hex: String,
+    /// The signer's answer: the one entry of
+    /// `TransactionSignedOfflineResponse.transactions`.
+    pub signed: SignedOfflineTransaction,
+    /// The wallet's view key and public spend key, as given to
+    /// `CreateUnsignedTransactionRequest`.
+    pub view_key_hex: String,
+    pub pub_spend_key_hex: String,
+    /// "txHash:outputIndex" of the outputs spent, in the order of
+    /// `signed.spent_key_images`, to mark them pending once relayed.
+    #[serde(default)]
+    pub spent_output_hashes: Vec<String>,
+    #[serde(default)]
+    pub do_not_relay: bool,
 }
 
 #[cfg(test)]
@@ -2333,6 +2364,36 @@ mod tests {
         )
         .expect("deserialize");
         assert_eq!(unsigned.source_account, Some(4));
+    }
+
+    #[test]
+    fn broadcast_signed_offline_transaction_request_deserialize() {
+        let json = r#"{
+            "node_url": "http://node:18081",
+            "unsigned_tx_hex": "aabb",
+            "signed": {
+                "tx_id": "txid", "tx_blob": "ccdd", "fee": 42, "tx_key": "key",
+                "tx_key_additional": ["extra"], "spent_key_images": ["ki"],
+                "change_outputs": [{
+                    "tx_hash": "txid", "output_index": 1, "amount": 7,
+                    "amount_xmr": "0.000000000007", "key": "k", "key_offset": "o",
+                    "commitment_mask": "m", "subaddress_index": null,
+                    "received_output_bytes": "b", "key_image": "cki"
+                }]
+            },
+            "view_key_hex": "view",
+            "pub_spend_key_hex": "spend",
+            "spent_output_hashes": ["h:0"]
+        }"#;
+        let req: BroadcastSignedOfflineTransactionRequest =
+            serde_json::from_str(json).expect("deserialize");
+        assert_eq!(req.unsigned_tx_hex, "aabb");
+        assert_eq!(req.signed.tx_id, "txid");
+        assert_eq!(req.signed.fee, 42);
+        assert_eq!(req.signed.tx_key_additional, vec!["extra"]);
+        assert_eq!(req.signed.change_outputs[0].key_image, "cki");
+        assert_eq!(req.spent_output_hashes, vec!["h:0"]);
+        assert!(!req.do_not_relay);
     }
 
     #[test]

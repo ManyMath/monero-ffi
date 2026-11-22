@@ -94,6 +94,29 @@ pub struct BroadcastTransaction {
     pub do_not_relay: bool,
 }
 
+/// Relay an offline signer's answer to `unsigned_tx_hex`, once it checks out.
+#[derive(Clone)]
+pub struct BroadcastSignedOffline {
+    pub node_url: String,
+    pub unsigned_tx_hex: String,
+    pub signed: monero_rust::native::OfflineSignResult,
+    pub view_key_hex: Zeroizing<String>,
+    pub pub_spend_key_hex: String,
+    pub spent_output_hashes: Vec<String>,
+    pub do_not_relay: bool,
+}
+
+/// The view key stays out of logs.
+impl std::fmt::Debug for BroadcastSignedOffline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BroadcastSignedOffline")
+            .field("node_url", &self.node_url)
+            .field("signed", &self.signed)
+            .field("do_not_relay", &self.do_not_relay)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StartContinuousScan {
     pub node_url: String,

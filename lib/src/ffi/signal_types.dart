@@ -326,6 +326,16 @@ class SignedOfflineTransaction {
     required this.changeOutputs,
   });
 
+  Map<String, dynamic> toJson() => {
+    'tx_id': txId,
+    'tx_blob': txBlob,
+    'fee': fee,
+    'tx_key': txKey,
+    'tx_key_additional': txKeyAdditional,
+    'spent_key_images': spentKeyImages,
+    'change_outputs': changeOutputs.map((e) => e.toJson()).toList(),
+  };
+
   factory SignedOfflineTransaction.fromJson(Map<String, dynamic> json) =>
       SignedOfflineTransaction(
         txId: json['tx_id'] as String,
@@ -773,7 +783,7 @@ void _send(String fnName, Map<String, dynamic> data) {
 }
 
 // ---------------------------------------------------------------------------
-// DartSignal types (Dart -> Rust, 46 total)
+// DartSignal types (Dart -> Rust, 47 total)
 // Each has sendSignalToRust().
 // ---------------------------------------------------------------------------
 
@@ -1622,6 +1632,36 @@ class RingDatabaseStoredRequest {
     'success': success,
     if (error != null) 'error': error,
   });
+}
+
+class BroadcastSignedOfflineTransactionRequest {
+  final String nodeUrl;
+  final String unsignedTxHex;
+  final SignedOfflineTransaction signed;
+  final String viewKeyHex;
+  final String pubSpendKeyHex;
+  final List<String> spentOutputHashes;
+  final bool doNotRelay;
+  const BroadcastSignedOfflineTransactionRequest({
+    required this.nodeUrl,
+    required this.unsignedTxHex,
+    required this.signed,
+    required this.viewKeyHex,
+    required this.pubSpendKeyHex,
+    this.spentOutputHashes = const [],
+    this.doNotRelay = false,
+  });
+
+  void sendSignalToRust() =>
+      _send('send_broadcast_signed_offline_transaction_request', {
+        'node_url': nodeUrl,
+        'unsigned_tx_hex': unsignedTxHex,
+        'signed': signed.toJson(),
+        'view_key_hex': viewKeyHex,
+        'pub_spend_key_hex': pubSpendKeyHex,
+        'spent_output_hashes': spentOutputHashes,
+        'do_not_relay': doNotRelay,
+      });
 }
 
 // ---------------------------------------------------------------------------

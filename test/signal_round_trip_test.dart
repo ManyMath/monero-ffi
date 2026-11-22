@@ -670,6 +670,41 @@ void main() {
     });
   });
 
+  group('DartSignal: BroadcastSignedOfflineTransactionRequest', () {
+    test('carries the request and the signer\'s transaction', () {
+      const signed = SignedOfflineTransaction(
+        txId: 'txid',
+        txBlob: 'ccdd',
+        fee: 42,
+        txKey: 'key',
+        txKeyAdditional: ['extra'],
+        spentKeyImages: ['ki'],
+        changeOutputs: [],
+      );
+      const req = BroadcastSignedOfflineTransactionRequest(
+        nodeUrl: 'http://node:18081',
+        unsignedTxHex: 'aabb',
+        signed: signed,
+        viewKeyHex: 'view',
+        pubSpendKeyHex: 'spend',
+        spentOutputHashes: ['h:0'],
+      );
+      expect(req.unsignedTxHex, 'aabb');
+      expect(req.doNotRelay, false);
+
+      // The signer's transaction goes back as it came: the same keys both ways.
+      final json = signed.toJson();
+      expect(json['tx_id'], 'txid');
+      expect(json['tx_key_additional'], ['extra']);
+      final back = SignedOfflineTransaction.fromJson(
+        jsonDecode(jsonEncode(json)) as Map<String, dynamic>,
+      );
+      expect(back.txBlob, 'ccdd');
+      expect(back.fee, 42);
+      expect(back.spentKeyImages, ['ki']);
+    });
+  });
+
   group('DartSignal: CreateUnsignedTransactionRequest', () {
     test('offline signing fields', () {
       final req = CreateUnsignedTransactionRequest(

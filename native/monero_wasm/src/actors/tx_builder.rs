@@ -52,6 +52,9 @@ impl TxBuilderActor {
         _owned_tasks.spawn(Self::listen_to_tx_requests(self_addr.clone()));
         _owned_tasks.spawn(Self::listen_to_sweep_requests(self_addr.clone()));
         _owned_tasks.spawn(Self::listen_to_broadcast_requests(self_addr.clone()));
+        _owned_tasks.spawn(Self::listen_to_broadcast_signed_offline_requests(
+            self_addr.clone(),
+        ));
         _owned_tasks.spawn(Self::listen_to_proof_requests(self_addr.clone()));
         _owned_tasks.spawn(Self::listen_to_unsigned_tx_requests(self_addr.clone()));
         _owned_tasks.spawn(Self::listen_to_sign_unsigned_requests(self_addr.clone()));
@@ -185,6 +188,24 @@ impl TxBuilderActor {
                     spent_output_hashes: request.spent_output_hashes,
                     tx_id: request.tx_id,
                     spent_key_images: request.spent_key_images,
+                    do_not_relay: request.do_not_relay,
+                })
+                .await;
+        }
+    }
+
+    async fn listen_to_broadcast_signed_offline_requests(mut self_addr: Address<Self>) {
+        let mut receiver =
+            crate::ffi_web::get_broadcast_signed_offline_transaction_request_receiver();
+        while let Some(request) = receiver.recv().await {
+            let _ = self_addr
+                .notify(BroadcastSignedOffline {
+                    node_url: request.node_url,
+                    unsigned_tx_hex: request.unsigned_tx_hex,
+                    signed: offline_sign_result(request.signed),
+                    view_key_hex: zeroize::Zeroizing::new(request.view_key_hex),
+                    pub_spend_key_hex: request.pub_spend_key_hex,
+                    spent_output_hashes: request.spent_output_hashes,
                     do_not_relay: request.do_not_relay,
                 })
                 .await;
@@ -673,15 +694,100 @@ impl Notifiable<SweepAll> for TxBuilderActor {
     }
 }
 
+/// What a relay leaves to do once the daemon has the transaction.
+struct Relayed {
+    tx_id: String,
+    spent_key_images: Vec<String>,
+    spent_output_hashes: Vec<String>,
+    do_not_relay: bool,
+}
+
+/// Tell the wallet actor and Dart how a relay went.
+async fn finish_relay(
+    outcome: Result<(), String>,
+    relayed: Relayed,
+    wallet_actor: Option<Address<super::wallet::WalletActor>>,
+) {
+    match outcome {
+        Ok(()) => {
+            log::info!("Transaction broadcast successful!");
+
+            // Only mutate wallet pending state when the transaction was actually relayed.
+            if !relayed.do_not_relay {
+                if let Some(mut wallet) = wallet_actor {
+                    // Build PendingSpendInfo by zipping key images with output hashes
+                    let spends: Vec<PendingSpendInfo> = relayed
+                        .spent_key_images
+                        .iter()
+                        .zip(relayed.spent_output_hashes.iter())
+                        .map(|(ki, oh)| PendingSpendInfo {
+                            key_image: ki.clone(),
+                            output_key: oh.clone(),
+                            amount: 0, // amount will be resolved from wallet state
+                        })
+                        .collect();
+
+                    let _ = wallet
+                        .notify(AddPendingSpends {
+                            tx_id: relayed.tx_id.clone(),
+                            spends,
+                        })
+                        .await;
+                }
+            }
+
+            TransactionBroadcastResponse {
+                success: true,
+                error: None,
+                error_code: None,
+                error_hint: None,
+                error_transient: None,
+                tx_id: Some(relayed.tx_id),
+                is_retryable: false,
+                is_double_spend: false,
+            }
+            .send_signal_to_dart();
+        }
+        Err(e) => relay_error_response(&e).send_signal_to_dart(),
+    }
+}
+
+/// The answer for a relay that failed. A transaction refused before it was sent is not
+/// worth sending again, whatever words its reason happens to contain.
+fn relay_error_response(error: &str) -> TransactionBroadcastResponse {
+    let error_str = format!("Broadcast failed: {}", error);
+    log::error!("{}", error_str);
+    let err = ErrorResponse::from_string(&error_str);
+    let refused = err.code == crate::error_codes::ERR_TX_NOT_AS_REQUESTED;
+    let (is_double_spend, is_retryable) = if refused {
+        (false, false)
+    } else {
+        monero_rust::classify_broadcast_error(&error_str)
+    };
+    let error_code = if is_double_spend {
+        crate::error_codes::ERR_TX_DOUBLE_SPEND
+    } else if is_retryable {
+        crate::error_codes::ERR_RPC_CONNECTION
+    } else {
+        err.code
+    };
+    TransactionBroadcastResponse {
+        success: false,
+        error: Some(error_str),
+        error_code: Some(error_code),
+        error_hint: err.hint,
+        error_transient: Some(is_retryable || err.transient),
+        tx_id: None,
+        is_retryable,
+        is_double_spend,
+    }
+}
+
 #[async_trait]
 impl Notifiable<BroadcastTransaction> for TxBuilderActor {
     async fn notify(&mut self, msg: BroadcastTransaction, _ctx: &Context<Self>) {
         let wallet_actor = self.wallet_actor.clone();
         let wallet_state = self.wallet_state.clone();
-        let tx_id = msg.tx_id.clone();
-        let spent_key_images = msg.spent_key_images.clone();
-        let spent_output_hashes = msg.spent_output_hashes.clone();
-        let do_not_relay = msg.do_not_relay;
 
         log::info!("Broadcasting transaction...");
 
@@ -690,87 +796,109 @@ impl Notifiable<BroadcastTransaction> for TxBuilderActor {
             // The relay goes through the wallet state: the core records the rings the
             // transaction carries, stores them, and only then hands it to the daemon.
             // The lock is released before the wallet actor is told about the spend.
-            let relayed = match &wallet_state {
+            let outcome = match &wallet_state {
                 Some(wallet_state) => {
                     let mut state = wallet_state.lock().await;
                     crate::core_rpc::broadcast_transaction(
                         &msg.node_url,
                         &msg.tx_blob,
                         &mut state,
-                        do_not_relay,
+                        msg.do_not_relay,
                     )
                     .await
                 }
                 None => Err("Wallet actor not initialized".to_string()),
             };
-            match relayed {
-                Ok(()) => {
-                    log::info!("Transaction broadcast successful!");
+            let relayed = Relayed {
+                tx_id: msg.tx_id,
+                spent_key_images: msg.spent_key_images,
+                spent_output_hashes: msg.spent_output_hashes,
+                do_not_relay: msg.do_not_relay,
+            };
+            finish_relay(outcome, relayed, wallet_actor).await;
+        });
+    }
+}
 
-                    // Only mutate wallet pending state when the transaction was actually relayed.
-                    if !do_not_relay {
-                        if let Some(mut wallet) = wallet_actor {
-                            // Build PendingSpendInfo by zipping key images with output hashes
-                            let spends: Vec<PendingSpendInfo> = spent_key_images
-                                .iter()
-                                .zip(spent_output_hashes.iter())
-                                .map(|(ki, oh)| PendingSpendInfo {
-                                    key_image: ki.clone(),
-                                    output_key: oh.clone(),
-                                    amount: 0, // amount will be resolved from wallet state
-                                })
-                                .collect();
+/// Relay an offline signer's answer through the wallet state, after the core has
+/// checked it against the request.
+async fn relay_signed_offline(
+    wallet_state: &super::wallet::SharedWalletState,
+    msg: &BroadcastSignedOffline,
+) -> Result<(), String> {
+    let mut state = wallet_state.lock().await;
+    crate::core_rpc::broadcast_offline_signed_transaction(
+        &msg.node_url,
+        &msg.unsigned_tx_hex,
+        &msg.signed,
+        &msg.view_key_hex,
+        &msg.pub_spend_key_hex,
+        &mut state,
+        msg.do_not_relay,
+    )
+    .await
+}
 
-                            let _ = wallet
-                                .notify(AddPendingSpends {
-                                    tx_id: tx_id.clone(),
-                                    spends,
-                                })
-                                .await;
-                        }
-                    }
+/// The signer's one transaction as the core's sign result: the result describes its
+/// first transaction at the top and lists every one below, and the check holds the two
+/// against each other.
+fn offline_sign_result(signed: SignedOfflineTransaction) -> monero_rust::native::OfflineSignResult {
+    let change_outputs: Vec<monero_rust::native::ChangeOutputInfo> = signed
+        .change_outputs
+        .into_iter()
+        .map(|c| monero_rust::native::ChangeOutputInfo {
+            tx_hash: c.tx_hash,
+            output_index: c.output_index,
+            amount: c.amount,
+            key: c.key,
+            key_offset: c.key_offset,
+            commitment_mask: c.commitment_mask,
+            subaddress_index: c.subaddress_index,
+            received_output_bytes: c.received_output_bytes,
+            key_image: c.key_image,
+        })
+        .collect();
+    let transaction = monero_rust::native::OfflineSignedTransaction {
+        tx_id: signed.tx_id,
+        fee: signed.fee,
+        tx_blob: signed.tx_blob,
+        tx_key: signed.tx_key,
+        tx_key_additional: signed.tx_key_additional,
+        spent_key_images: signed.spent_key_images,
+        change_outputs,
+    };
+    monero_rust::native::OfflineSignResult {
+        tx_id: transaction.tx_id.clone(),
+        fee: transaction.fee,
+        tx_blob: transaction.tx_blob.clone(),
+        tx_key: transaction.tx_key.clone(),
+        tx_key_additional: transaction.tx_key_additional.clone(),
+        spent_key_images: transaction.spent_key_images.clone(),
+        change_outputs: transaction.change_outputs.clone(),
+        transactions: vec![transaction],
+    }
+}
 
-                    TransactionBroadcastResponse {
-                        success: true,
-                        error: None,
-                        error_code: None,
-                        error_hint: None,
-                        error_transient: None,
-                        tx_id: Some(tx_id),
-                        is_retryable: false,
-                        is_double_spend: false,
-                    }
-                    .send_signal_to_dart();
-                }
-                Err(e) => {
-                    let error_str = format!("Broadcast failed: {}", e);
-                    log::error!("{}", error_str);
-                    let (is_double_spend, is_retryable) =
-                        monero_rust::classify_broadcast_error(&error_str);
+#[async_trait]
+impl Notifiable<BroadcastSignedOffline> for TxBuilderActor {
+    async fn notify(&mut self, msg: BroadcastSignedOffline, _ctx: &Context<Self>) {
+        let wallet_actor = self.wallet_actor.clone();
+        let wallet_state = self.wallet_state.clone();
 
-                    let err = ErrorResponse::from_string(&error_str);
-                    let error_transient = Some(is_retryable || err.transient);
-                    let error_code = if is_double_spend {
-                        Some(crate::error_codes::ERR_TX_DOUBLE_SPEND)
-                    } else if is_retryable {
-                        Some(crate::error_codes::ERR_RPC_CONNECTION)
-                    } else {
-                        Some(err.code)
-                    };
+        log::info!("Checking and broadcasting an offline-signed transaction...");
 
-                    TransactionBroadcastResponse {
-                        success: false,
-                        error: Some(error_str),
-                        error_code,
-                        error_hint: err.hint,
-                        error_transient,
-                        tx_id: None,
-                        is_retryable,
-                        is_double_spend,
-                    }
-                    .send_signal_to_dart();
-                }
-            }
+        spawn_local(async move {
+            let outcome = match &wallet_state {
+                Some(wallet_state) => relay_signed_offline(wallet_state, &msg).await,
+                None => Err("Wallet actor not initialized".to_string()),
+            };
+            let relayed = Relayed {
+                tx_id: msg.signed.tx_id,
+                spent_key_images: msg.signed.spent_key_images,
+                spent_output_hashes: msg.spent_output_hashes,
+                do_not_relay: msg.do_not_relay,
+            };
+            finish_relay(outcome, relayed, wallet_actor).await;
         });
     }
 }
@@ -1917,6 +2045,194 @@ mod tests {
             error.contains("wallet debit exceeds the approved limit"),
             "{error}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // An offline signer's answer is checked against the request before relay
+    // -----------------------------------------------------------------------
+    //
+    // The request is the same cold signing vector, in the crate's own unsigned format.
+    // The online wallet holds the view key and the public spend key only.
+
+    const COLD_SPEND_KEY: &str = "148d78d2aba7dbca5cd8f6abcfb0b3c009ffbdbea1ff373d50ed94d78286640e";
+    const COLD_VIEW_KEY: &str = "49774391fa5e8d249fc2c5b45dadef13534bf2483dede880dac88f061e809100";
+    /// Nothing listens here: a relay that gets as far as the node fails on the node.
+    const NO_NODE: &str = "http://127.0.0.1:1";
+
+    fn key(hex_key: &str) -> [u8; 32] {
+        decode_private_key_hex(hex_key, "test key").expect("a 32-byte key")
+    }
+
+    fn cold_public_spend_key() -> String {
+        let keys = monero_rust::derive_keys(COLD_SEED, monero_rust::Network::Mainnet, "")
+            .expect("the cold wallet's keys");
+        hex::encode(keys.public_spend_key)
+    }
+
+    /// What the online wallet asks the signer to sign.
+    fn offline_request() -> String {
+        monero_rust::native::create_unsigned_transaction_from_wallet2_txset_keys(
+            key(COLD_SPEND_KEY),
+            key(COLD_VIEW_KEY),
+            include_bytes!("../../tests/vectors/cold_signing_regtest_v0_18_5_0/unsigned_monero_tx"),
+            "mainnet",
+        )
+        .expect("the vector converts")
+        .unsigned_tx_hex
+    }
+
+    /// A request that differs from `offline_request` as `edit` makes it.
+    fn edited_request(
+        edit: impl FnOnce(&mut monero_rust::unsigned_tx::UnsignedTransaction),
+    ) -> String {
+        let bytes = hex::decode(offline_request()).expect("hex");
+        let mut unsigned =
+            monero_rust::unsigned_tx::UnsignedTransaction::from_bytes(&bytes).expect("a request");
+        edit(&mut unsigned);
+        hex::encode(unsigned.serialize())
+    }
+
+    /// The signer's answer to `unsigned_hex`, as it reaches the online wallet in
+    /// `TransactionSignedOfflineResponse.transactions`.
+    fn signed_offline(unsigned_hex: &str) -> SignedOfflineTransaction {
+        let (spend, view) = (key(COLD_SPEND_KEY), key(COLD_VIEW_KEY));
+        let approval = monero_rust::tx_builder::preview_unsigned_transaction(
+            spend,
+            view,
+            unsigned_hex,
+            "mainnet",
+        )
+        .and_then(|preview| preview.approve(u64::MAX, u64::MAX))
+        .expect("the signer reviews and approves");
+        let result = monero_rust::tx_builder::sign_unsigned_transaction_with_private_keys(
+            spend,
+            view,
+            unsigned_hex,
+            "mainnet",
+            &approval,
+        )
+        .expect("the signer signs");
+        let tx = result
+            .transactions
+            .into_iter()
+            .next()
+            .expect("one transaction");
+        SignedOfflineTransaction {
+            tx_id: tx.tx_id,
+            tx_blob: tx.tx_blob,
+            fee: tx.fee,
+            tx_key: tx.tx_key,
+            tx_key_additional: tx.tx_key_additional,
+            spent_key_images: tx.spent_key_images,
+            change_outputs: tx
+                .change_outputs
+                .into_iter()
+                .map(|c| ChangeOutput {
+                    tx_hash: c.tx_hash,
+                    output_index: c.output_index,
+                    amount: c.amount,
+                    amount_xmr: crate::signals::format_xmr_amount(c.amount),
+                    key: c.key,
+                    key_offset: c.key_offset,
+                    commitment_mask: c.commitment_mask,
+                    subaddress_index: c.subaddress_index,
+                    received_output_bytes: c.received_output_bytes,
+                    key_image: c.key_image,
+                })
+                .collect(),
+        }
+    }
+
+    fn copy_of(signed: &SignedOfflineTransaction) -> SignedOfflineTransaction {
+        serde_json::to_value(signed)
+            .and_then(serde_json::from_value)
+            .expect("the signal crosses both ways")
+    }
+
+    /// Relay `signed` as the answer to `unsigned_hex`, the way the signal's handler
+    /// does, to a node that is not there.
+    async fn relay_offline(
+        unsigned_hex: &str,
+        signed: SignedOfflineTransaction,
+    ) -> Result<(), String> {
+        let ctx = Context::new();
+        let wallet = crate::actors::wallet::WalletActor::new(ctx.address());
+        let msg = BroadcastSignedOffline {
+            node_url: NO_NODE.to_string(),
+            unsigned_tx_hex: unsigned_hex.to_string(),
+            signed: offline_sign_result(signed),
+            view_key_hex: zeroize::Zeroizing::new(COLD_VIEW_KEY.to_string()),
+            pub_spend_key_hex: cold_public_spend_key(),
+            spent_output_hashes: Vec::new(),
+            do_not_relay: false,
+        };
+        relay_signed_offline(&wallet.shared_state(), &msg).await
+    }
+
+    /// The transaction that was asked for passes the check. With no node to take it the
+    /// relay then fails there, and not for anything about the transaction.
+    #[tokio::test]
+    async fn the_offline_signed_transaction_that_was_asked_for_passes_the_check() {
+        let request = offline_request();
+        let signed = signed_offline(&request);
+
+        monero_rust::signed_tx_checks::check_offline_signed_transaction(
+            &request,
+            &offline_sign_result(copy_of(&signed)),
+            &key(COLD_VIEW_KEY),
+            &key(&cold_public_spend_key()),
+        )
+        .expect("the honest signer's transaction is what was asked for");
+
+        let error = relay_offline(&request, signed)
+            .await
+            .expect_err("no node is listening");
+        assert!(!error.contains("Refusing to relay"), "{error}");
+        assert!(error.contains("Failed to broadcast"), "{error}");
+    }
+
+    /// A transaction that is not what the request asks for - another amount, other
+    /// inputs - or whose transaction key or fee is misstated is refused before anything
+    /// is sent. The request it is held against is this wallet's own copy, so a signer
+    /// that signed something else has nothing to hand back that makes it pass.
+    #[tokio::test]
+    async fn an_offline_signed_transaction_that_differs_from_the_request_is_refused() {
+        let request = offline_request();
+        let signed = signed_offline(&request);
+
+        // The same signed transaction held against requests it does not answer.
+        let asked_for_another_amount = edited_request(|tx| tx.payments[0].1 -= 1);
+        let asked_for_other_inputs = edited_request(|tx| {
+            tx.inputs.reverse();
+            tx.inputs.truncate(1);
+        });
+        let mut misstated_key = copy_of(&signed);
+        misstated_key.tx_key = "07".to_string() + &"00".repeat(31);
+        let mut misstated_fee = copy_of(&signed);
+        misstated_fee.fee += 1;
+
+        for (case, request, signed) in [
+            (
+                "another amount",
+                &asked_for_another_amount,
+                copy_of(&signed),
+            ),
+            ("other inputs", &asked_for_other_inputs, copy_of(&signed)),
+            ("a misstated transaction key", &request, misstated_key),
+            ("a misstated fee", &request, misstated_fee),
+        ] {
+            let error = relay_offline(request, signed).await.expect_err(case);
+            assert!(error.starts_with("Refusing to relay"), "{case}: {error}");
+
+            let response = relay_error_response(&error);
+            assert_eq!(
+                response.error_code,
+                Some(crate::error_codes::ERR_TX_NOT_AS_REQUESTED),
+                "{case}"
+            );
+            assert!(!response.is_retryable, "{case}: a refusal is final");
+            assert_eq!(response.error_transient, Some(false), "{case}");
+        }
     }
 
     // Helper function to simulate the input selection logic using core

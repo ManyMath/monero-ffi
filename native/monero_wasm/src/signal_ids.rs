@@ -50,6 +50,7 @@ pub const STOP_UR_ENCODER_REQUEST: u32 = 43;
 pub const UR_DECODE_FRAME_REQUEST: u32 = 44;
 pub const RESET_UR_DECODER_REQUEST: u32 = 45;
 pub const RING_DATABASE_STORED_REQUEST: u32 = 46;
+pub const BROADCAST_SIGNED_OFFLINE_TRANSACTION_REQUEST: u32 = 47;
 
 // -- RustSignal IDs (Rust -> Dart) --
 pub const MONERO_TEST_RESPONSE: u32 = 101;
@@ -233,6 +234,9 @@ pub(crate) fn route_dart_signal(signal_id: u32, data: Vec<u8>) -> Result<(), Str
         RESET_UR_DECODER_REQUEST => crate::ffi_web::dispatch_reset_ur_decoder_request(json_str),
         RING_DATABASE_STORED_REQUEST => {
             crate::ffi_web::dispatch_ring_database_stored_request(json_str)
+        }
+        BROADCAST_SIGNED_OFFLINE_TRANSACTION_REQUEST => {
+            crate::ffi_web::dispatch_broadcast_signed_offline_transaction_request(json_str)
         }
         _ => Err(format!("unknown signal_id: {signal_id}")),
     };
