@@ -17,7 +17,16 @@ pub fn generate_ffi_web(signals: &[SignalClass]) -> String {
 
     let mut out = String::new();
 
-    out.push_str(FFI_WEB_PREAMBLE);
+    // The signals are imported by name: the file uses the Dart2Rust and Rust2Dart types
+    // and nothing else from the module, and the crate denies wildcard imports.
+    let mut imported: Vec<&str> = dart2rust
+        .iter()
+        .chain(&rust2dart)
+        .map(|sig| sig.name.as_str())
+        .collect();
+    imported.sort_unstable();
+    let imports = format!("use crate::signals::{{{}}};", imported.join(", "));
+    out.push_str(&FFI_WEB_PREAMBLE.replace(SIGNAL_IMPORTS, &imports));
     out.push('\n');
 
     // Comment header for the dart_signal! block
@@ -38,18 +47,11 @@ pub fn generate_ffi_web(signals: &[SignalClass]) -> String {
     out.push('\n');
 
     out.push_str("impl_send_to_dart! {\n");
-    for (i, sig) in rust2dart.iter().enumerate() {
-        if i < rust2dart.len() - 1 {
-            out.push_str(&format!(
-                "    {} => \"{}\",\n",
-                sig.name, sig.name
-            ));
-        } else {
-            out.push_str(&format!(
-                "    {} => \"{}\",\n",
-                sig.name, sig.name
-            ));
-        }
+    for sig in &rust2dart {
+        out.push_str(&format!(
+            "    {} => \"{}\",\n",
+            sig.name, sig.name
+        ));
     }
     out.push_str("}\n");
 
@@ -74,13 +76,13 @@ pub fn generate_signal_ids(signals: &[SignalClass]) -> String {
         .collect();
 
     let mut out = String::new();
-    out.push_str("/// Numeric signal IDs shared between Rust and Dart.\n");
+    out.push_str("//! Numeric signal IDs shared between Rust and Dart.\n");
     out.push_str(
-        "/// DartSignal = Dart->Rust (requests), RustSignal = Rust->Dart (responses).\n",
+        "//! DartSignal = Dart->Rust (requests), RustSignal = Rust->Dart (responses).\n",
     );
-    out.push_str("///\n");
+    out.push_str("//!\n");
     out.push_str(
-        "/// IMPORTANT: These IDs must stay in sync with `hub_signal_ids.dart` on the Dart side.\n",
+        "//! IMPORTANT: These IDs must stay in sync with `hub_signal_ids.dart` on the Dart side.\n",
     );
     out.push('\n');
 
@@ -165,12 +167,16 @@ fn pascal_to_screaming_snake(s: &str) -> String {
 // Verbatim template sections
 // ---------------------------------------------------------------------------
 
-const FFI_WEB_PREAMBLE: &str = r#"use std::cell::RefCell;
+/// Where the generated import of the signal types goes in the preamble.
+const SIGNAL_IMPORTS: &str = "@SIGNAL_IMPORTS@";
+
+const FFI_WEB_PREAMBLE: &str = r#"#[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
-use crate::signals::*;
+@SIGNAL_IMPORTS@
 
 // ---------------------------------------------------------------------------
 // Macro: generate DartSignal channel infrastructure
@@ -190,7 +196,7 @@ macro_rules! dart_signal {
             #[cfg(target_arch = "wasm32")]
             thread_local! {
                 static [<$snake:upper _SENDER>]: RefCell<Option<tokio::sync::mpsc::UnboundedSender<$type>>>
-                    = RefCell::new(None);
+                    = const { RefCell::new(None) };
             }
 
             // Native: Mutex<Option<>> allows re-initialization on hub restart.
@@ -256,7 +262,7 @@ const FFI_WEB_CALLBACK_SECTION: &str = r#"// -----------------------------------
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static DART_CALLBACK: RefCell<Option<js_sys::Function>> = RefCell::new(None);
+    static DART_CALLBACK: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
 }
 
 #[cfg(target_arch = "wasm32")]

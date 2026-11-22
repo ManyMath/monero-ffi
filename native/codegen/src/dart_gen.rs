@@ -361,7 +361,7 @@ fn gen_from_json_arrow(name: &str, fields: &[Field]) -> String {
         );
     }
 
-    let exprs: Vec<String> = fields.iter().map(|f| from_json_expr(f)).collect();
+    let exprs: Vec<String> = fields.iter().map(from_json_expr).collect();
 
     // Single-line if exactly 1 field with a simple expression
     if exprs.len() == 1 && !exprs[0].contains('\n') {

@@ -1,9 +1,39 @@
+#[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
-use crate::signals::*;
+use crate::signals::{
+    AddressDerivedResponse, BalanceResponse, Bip39LegacySeedResponse, BlockHashesResponse,
+    BlockHeightFromTimestampResponse, BlockScanResponse, BroadcastSignedOfflineTransactionRequest,
+    BroadcastTransactionRequest, BuildSignedTxSetRequest, ConvertBip39ToLegacyRequest,
+    CreateTransactionRequest, CreateUnsignedTransactionRequest, CreateWalletRequest,
+    DaemonHeightResponse, DeriveAddressRequest, DeriveEncryptionKeyRequest, DeriveKeysRequest,
+    DeriveSubaddressRequest, DoubleSpendDetectedResponse, EncryptionKeyDerivedResponse,
+    ExportKeyImagesRequest, ExportKeysFileRequest, ExportKeysFileResponse,
+    ExtractSignedTxSetRequest, FreezeOutputRequest, FreezeThawResponse, GenerateOutProofRequest,
+    GenerateSeedRequest, GetBalanceRequest, GetBlockHashesRequest,
+    GetBlockHeightFromTimestampRequest, GetPendingStateRequest, GetSeedBirthdayRequest,
+    ImportKeyImagesRequest, ImportKeysFileRequest, ImportKeysFileResponse,
+    InspectUnsignedTxSetRequest, KeyImagesExportedResponse, KeyImagesImportedResponse,
+    KeysDerivedResponse, LoadWalletDataRequest, MempoolScanRequest, MempoolScanResponse,
+    MoneroTestRequest, MoneroTestResponse, MultiWalletScanResponse, OutProofGeneratedResponse,
+    PendingStateResponse, PreviewUnsignedTransactionRequest, QrFrameResponse,
+    QueryDaemonHeightRequest, ReorgDetectedResponse, ResetUrDecoderRequest,
+    RestoreWalletDataRequest, RingConflictDetectedResponse, RingDatabaseStoredRequest,
+    SaveWalletDataRequest, SaveWithDerivedKeyRequest, ScanBlockMultiWalletRequest,
+    ScanBlockRequest, SeedBirthdayResponse, SeedGeneratedResponse, SignUnsignedTransactionRequest,
+    SignedTxSetBuiltResponse, SignedTxSetExtractedResponse, SpentStatusUpdatedResponse,
+    StartContinuousScanRequest, StartMultiWalletScanRequest, StartSyncRequest,
+    StartUrEncoderRequest, StopScanRequest, StopUrEncoderRequest, StoreRingDatabaseUpdate,
+    SubaddressDerivedResponse, SweepAllRequest, SyncProgressResponse, ThawOutputRequest,
+    TransactionBroadcastResponse, TransactionCreatedResponse, TransactionSignedOfflineResponse,
+    TransactionStatusUpdate, UnsignedTransactionCreatedResponse,
+    UnsignedTransactionPreviewedResponse, UnsignedTxSetInspectedResponse, UrDecodeCompleteResponse,
+    UrDecodeFrameRequest, UrDecodeProgressResponse, WalletCreatedResponse,
+    WalletDataLoadedResponse, WalletDataRestoredResponse, WalletDataSavedResponse,
+};
 
 // ---------------------------------------------------------------------------
 // Macro: generate DartSignal channel infrastructure
@@ -23,7 +53,7 @@ macro_rules! dart_signal {
             #[cfg(target_arch = "wasm32")]
             thread_local! {
                 static [<$snake:upper _SENDER>]: RefCell<Option<tokio::sync::mpsc::UnboundedSender<$type>>>
-                    = RefCell::new(None);
+                    = const { RefCell::new(None) };
             }
 
             // Native: Mutex<Option<>> allows re-initialization on hub restart.
@@ -152,7 +182,7 @@ dart_signal!(
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static DART_CALLBACK: RefCell<Option<js_sys::Function>> = RefCell::new(None);
+    static DART_CALLBACK: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
 }
 
 #[cfg(target_arch = "wasm32")]

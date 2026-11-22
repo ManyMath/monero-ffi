@@ -1,7 +1,7 @@
-/// Numeric signal IDs shared between Rust and Dart.
-/// DartSignal = Dart->Rust (requests), RustSignal = Rust->Dart (responses).
-///
-/// IMPORTANT: These IDs must stay in sync with `hub_signal_ids.dart` on the Dart side.
+//! Numeric signal IDs shared between Rust and Dart.
+//! DartSignal = Dart->Rust (requests), RustSignal = Rust->Dart (responses).
+//!
+//! IMPORTANT: These IDs must stay in sync with `hub_signal_ids.dart` on the Dart side.
 
 // -- DartSignal IDs (Dart -> Rust) --
 pub const MONERO_TEST_REQUEST: u32 = 1;
