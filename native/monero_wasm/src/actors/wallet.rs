@@ -25,17 +25,23 @@ use tokio::task::JoinSet;
 use tokio_with_wasm::alias as tokio;
 use zeroize::Zeroizing;
 
-/// Cross-platform spawn_local: uses wasm_bindgen_futures on WASM,
-/// tokio::task::spawn_local on native (requires a LocalSet or
-/// current_thread runtime).
+/// Run a handler's long work (node requests, scanning, building) as a task of its own,
+/// so the actor goes on to its next message.
+///
+/// On wasm32 the futures are not `Send` and there is one thread: `spawn_local`. On
+/// native they are `Send` and run as ordinary tasks. They must still share a thread
+/// with the actor, because the scan's prefetch slot, scanner cache and generation
+/// counter are thread-locals: the runtime `hub_init` builds is single-threaded, and so
+/// is the default test runtime. Tokio's own `spawn_local` is not usable here: it needs
+/// a `LocalSet`, which the actors do not run in, and panics without one.
 #[cfg(target_arch = "wasm32")]
 fn spawn_local<F: std::future::Future<Output = ()> + 'static>(f: F) {
     wasm_bindgen_futures::spawn_local(f);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_local<F: std::future::Future<Output = ()> + 'static>(f: F) {
-    tokio::task::spawn_local(f);
+fn spawn_local<F: std::future::Future<Output = ()> + Send + 'static>(f: F) {
+    tokio::spawn(f);
 }
 
 /// Get current time in seconds (WASM-safe).

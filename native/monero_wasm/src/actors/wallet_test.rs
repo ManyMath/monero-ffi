@@ -2078,3 +2078,43 @@ fn an_invalid_bip39_seed_answers_failure() {
     assert!(!response.success);
     assert!(response.error_code.is_some());
 }
+
+// ---------------------------------------------------------------------------
+// Handlers that spawn their work
+// ---------------------------------------------------------------------------
+
+/// A handler that hands its work to a task must be able to on the native runtime, the
+/// one `hub_init` builds. It used to call tokio's `spawn_local`, which needs a
+/// `LocalSet` the actors never ran in, so the first scan or send on native panicked the
+/// actor's task. The node here does not exist: the work fails, but it is spawned and
+/// the actor carries on.
+#[tokio::test]
+async fn a_handler_spawns_its_work_on_the_native_runtime() {
+    let ctx = Context::new();
+    let mut wallet = WalletActor::new(ctx.address());
+    let test_ctx = Context::new();
+
+    wallet
+        .notify(
+            StartContinuousScan {
+                node_url: "http://127.0.0.1:1".to_string(),
+                start_height: 0,
+                seed: Zeroizing::new(BIP39_SEED.to_string()),
+                passphrase: Zeroizing::new(String::new()),
+                network: "stagenet".to_string(),
+                account_lookahead: 0,
+                subaddress_lookahead: 0,
+                accounts_to_scan: None,
+                allow_insecure_http: true,
+            },
+            &test_ctx,
+        )
+        .await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+
+    // Still answering.
+    wallet.notify(restore(BIP39_SEED, vec![]), &test_ctx).await;
+    assert_eq!(wallet.current_height_for_test().await, 1500);
+}

@@ -27,8 +27,8 @@ fn spawn_local<F: std::future::Future<Output = ()> + 'static>(f: F) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_local<F: std::future::Future<Output = ()> + 'static>(f: F) {
-    tokio::task::spawn_local(f);
+fn spawn_local<F: std::future::Future<Output = ()> + Send + 'static>(f: F) {
+    tokio::spawn(f);
 }
 
 fn tx_error_response(msg: String) -> TransactionCreatedResponse {
