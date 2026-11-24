@@ -408,7 +408,7 @@ async fn a_batch_from_the_previous_wallet_is_not_applied_to_the_one_just_loaded(
         "wallet B must hold only its own outputs"
     );
     assert_eq!(
-        data.seed.as_deref(),
+        wallet.seed_for_test(),
         Some(OTHER_SEED),
         "a stale batch must not put the other wallet's seed back on the actor"
     );

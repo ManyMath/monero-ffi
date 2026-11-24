@@ -28,10 +28,10 @@ monero-rust = { path = "../../../monero-rust" }
 monero-ffi-protocol = { path = "../monero_ffi_protocol" }
 minicbor = { version = "0.19", features = ["std"] }
 
-# Encryption lives in monero-rust's encryption.rs, not here; chacha20poly1305, argon2 and
-# rand were declared but used by no file in this crate.
-# getrandom stays - actors/wallet.rs calls it directly, and the js feature is what makes it
-# work on wasm32.
+# Encryption lives in monero-rust's encryption.rs, not here: this crate has no cipher or
+# KDF dependency of its own.
+# getrandom is called directly, for the keys file IVs (actors/wallet.rs) and the ring
+# store request ids (ring_storage.rs); the js feature is what makes it work on wasm32.
 getrandom = { version = "0.2", features = ["js"] }
 base64 = "0.22"
 hex = "0.4"
@@ -39,13 +39,13 @@ log = "0.4"
 serde_json = "1.0"
 zeroize = "1.8"
 
-# Uncomment below to target the web.
+# The browser target. These build on native too, where tokio_with_wasm is plain tokio.
 tokio_with_wasm = { version = "0.8.5", features = ["rt", "macros", "time"] }
 wasm-bindgen = "0.2.100"
 wasm-bindgen-futures = "0.4"
 serde-wasm-bindgen = "0.6"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["console", "Crypto", "Storage", "Window", "Request", "RequestInit", "RequestMode", "RequestCredentials", "Response", "Headers"] }
+web-sys = { version = "0.3", features = ["console", "Crypto", "Window", "Request", "RequestInit", "RequestMode", "RequestCredentials", "Response", "Headers"] }
 
 [build-dependencies]
 cbindgen = "0.28"

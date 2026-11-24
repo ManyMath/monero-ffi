@@ -2,9 +2,8 @@ use crate::ffi_web::SendToDart;
 use crate::messages::{
     AddMempoolPendingSpends, AddPendingSpends, CheckMempoolConflicts, ContinueMultiWalletScan,
     ContinueScan, GetWalletData, HandleReorg, MarkOutputsSpent, RecordBlockHashes, SetDaemonHeight,
-    StartContinuousScan, StopScan, StoreOutputs, TrackTransaction, UpdateBalance,
-    UpdateMultiWalletScanState, UpdateOutputKeyImages, UpdateScanState, UpdateSpentStatus,
-    WalletData,
+    StartContinuousScan, StopScan, StoreOutputs, TrackTransaction, UpdateMultiWalletScanState,
+    UpdateOutputKeyImages, UpdateScanState, UpdateSpentStatus, WalletData,
 };
 use crate::signals::{
     AddressDerivedResponse, BalanceResponse, Bip39LegacySeedResponse, BlockHashesResponse,
@@ -486,6 +485,12 @@ impl WalletActor {
             .block_hashes
             .get_hash(height)
             .map(hex::encode)
+    }
+
+    /// The seed of the wallet the actor holds. A batch from another wallet's scan must
+    /// not change it.
+    pub(crate) fn seed_for_test(&self) -> Option<&str> {
+        self.seed.as_deref().map(String::as_str)
     }
 
     /// Send the ring persister's store requests to `outbox` instead of to Dart.
@@ -2051,13 +2056,6 @@ impl Notifiable<CreateWalletRequest> for WalletActor {
 }
 
 #[async_trait]
-impl Notifiable<UpdateBalance> for WalletActor {
-    async fn notify(&mut self, _msg: UpdateBalance, _ctx: &Context<Self>) {
-        // Balance is now computed from core_state, no-op
-    }
-}
-
-#[async_trait]
 impl Notifiable<GetBalanceRequest> for WalletActor {
     async fn notify(&mut self, _msg: GetBalanceRequest, _ctx: &Context<Self>) {
         let bal = self.core_state.lock().await.balance();
@@ -2143,8 +2141,6 @@ impl Handler<GetWalletData> for WalletActor {
     async fn handle(&mut self, _msg: GetWalletData, _ctx: &Context<Self>) -> Self::Result {
         let core_state = self.core_state.lock().await;
         WalletData {
-            seed: self.seed.as_deref().map(String::from),
-            network: self.network.clone(),
             outputs: core_state.outputs().to_vec(),
         }
     }

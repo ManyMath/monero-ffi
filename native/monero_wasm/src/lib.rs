@@ -30,7 +30,7 @@ pub mod wallet2_facade;
 mod wasm_fetch;
 
 #[cfg(target_arch = "wasm32")]
-pub use browser_impl::{BrowserStorage, CallbackRpcClient, JsTimeProvider, WasmRpcClient};
+pub use browser_impl::{CallbackRpcClient, JsTimeProvider, WasmRpcClient};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi_native;

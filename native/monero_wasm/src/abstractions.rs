@@ -8,22 +8,18 @@ pub type AbResult<T> = Result<T, AbError>;
 
 #[derive(Debug)]
 pub enum AbError {
-    Storage(String),
     Rpc(String),
     Serialization(String),
     Network(String),
-    NotFound(String),
     InvalidData(String),
 }
 
 impl std::fmt::Display for AbError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (kind, message) = match self {
-            Self::Storage(message) => ("Storage error", message),
             Self::Rpc(message) => ("RPC error", message),
             Self::Serialization(message) => ("Serialization error", message),
             Self::Network(message) => ("Network error", message),
-            Self::NotFound(message) => ("Not found", message),
             Self::InvalidData(message) => ("Invalid data", message),
         };
         write!(formatter, "{kind}: {message}")
@@ -31,16 +27,6 @@ impl std::fmt::Display for AbError {
 }
 
 impl std::error::Error for AbError {}
-
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-pub trait WalletStorage {
-    async fn save(&self, key: &str, data: &[u8]) -> AbResult<()>;
-    async fn load(&self, key: &str) -> AbResult<Vec<u8>>;
-    async fn delete(&self, key: &str) -> AbResult<()>;
-    async fn list_keys(&self) -> AbResult<Vec<String>>;
-    async fn exists(&self, key: &str) -> AbResult<bool>;
-}
 
 pub trait TimeProvider {
     fn now(&self) -> u64;

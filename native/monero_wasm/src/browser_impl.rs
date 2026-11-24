@@ -4,161 +4,15 @@
 
 use crate::abstractions::{
     AbError, AbResult, BlockResponse, GetOutsParams, OutsResponse, RpcClient, TimeProvider,
-    TxSubmitResponse, WalletStorage,
+    TxSubmitResponse,
 };
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose};
 use js_sys::Date;
 use serde::Deserialize;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Request, RequestCredentials, RequestInit, RequestMode, Response, Storage};
-
-/// Browser-based storage using localStorage
-pub struct BrowserStorage {
-    prefix: String,
-}
-
-impl BrowserStorage {
-    pub fn new(prefix: impl Into<String>) -> AbResult<Self> {
-        Ok(Self {
-            prefix: prefix.into(),
-        })
-    }
-
-    fn get_storage(&self) -> AbResult<Storage> {
-        let window =
-            web_sys::window().ok_or_else(|| AbError::Storage("No window object".into()))?;
-        window
-            .local_storage()
-            .map_err(|e| AbError::Storage(format!("Failed to access localStorage: {:?}", e)))?
-            .ok_or_else(|| AbError::Storage("localStorage not available".into()))
-    }
-
-    fn full_key(&self, key: &str) -> String {
-        format!("{}{}", self.prefix, key)
-    }
-
-    /// Validate key to prevent XSS attacks via localStorage keys
-    /// Uses whitelist approach for maximum security
-    fn validate_key(&self, key: &str) -> AbResult<()> {
-        // Reject empty keys
-        if key.is_empty() {
-            return Err(AbError::InvalidData("Key cannot be empty".into()));
-        }
-
-        // Reject excessively long keys (max 256 chars)
-        if key.len() > 256 {
-            return Err(AbError::InvalidData(
-                "Key exceeds maximum length of 256 characters".into(),
-            ));
-        }
-
-        // Whitelist approach: only allow alphanumeric, hyphen, underscore, and dot
-        if !key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        {
-            return Err(AbError::InvalidData(
-                "Key must contain only alphanumeric characters, hyphens, underscores, or dots"
-                    .into(),
-            ));
-        }
-
-        // Prevent path traversal attacks
-        if key.contains("..") {
-            return Err(AbError::InvalidData(
-                "Key cannot contain '..' (path traversal)".into(),
-            ));
-        }
-
-        Ok(())
-    }
-}
-
-#[async_trait(?Send)]
-impl WalletStorage for BrowserStorage {
-    async fn save(&self, key: &str, data: &[u8]) -> AbResult<()> {
-        self.validate_key(key)?;
-        let storage = self.get_storage()?;
-        let full_key = self.full_key(key);
-
-        let encoded = base64_encode(data);
-
-        storage
-            .set_item(&full_key, &encoded)
-            .map_err(|e| AbError::Storage(format!("Failed to save: {:?}", e)))?;
-
-        Ok(())
-    }
-
-    async fn load(&self, key: &str) -> AbResult<Vec<u8>> {
-        self.validate_key(key)?;
-        let storage = self.get_storage()?;
-        let full_key = self.full_key(key);
-
-        let encoded = storage
-            .get_item(&full_key)
-            .map_err(|e| AbError::Storage(format!("Failed to load: {:?}", e)))?
-            .ok_or_else(|| AbError::NotFound(format!("Key '{}' not found", key)))?;
-
-        base64_decode(&encoded)
-    }
-
-    async fn delete(&self, key: &str) -> AbResult<()> {
-        self.validate_key(key)?;
-        let storage = self.get_storage()?;
-        let full_key = self.full_key(key);
-
-        storage
-            .remove_item(&full_key)
-            .map_err(|e| AbError::Storage(format!("Failed to delete: {:?}", e)))?;
-
-        Ok(())
-    }
-
-    async fn list_keys(&self) -> AbResult<Vec<String>> {
-        let storage = self.get_storage()?;
-        let mut keys = Vec::new();
-
-        let length = storage
-            .length()
-            .map_err(|e| AbError::Storage(format!("Failed to get length: {:?}", e)))?;
-
-        // Limit to prevent unbounded memory growth (max 10000 keys)
-        const MAX_KEYS: u32 = 10000;
-        if length > MAX_KEYS {
-            return Err(AbError::Storage(format!(
-                "Too many keys in storage: {} (max {}). Consider implementing pagination.",
-                length, MAX_KEYS
-            )));
-        }
-
-        keys.reserve(length.min(1000) as usize); // Reserve reasonable capacity
-
-        for i in 0..length {
-            if let Ok(Some(key)) = storage.key(i)
-                && let Some(stripped) = key.strip_prefix(&self.prefix)
-            {
-                keys.push(stripped.to_string());
-            }
-        }
-
-        Ok(keys)
-    }
-
-    async fn exists(&self, key: &str) -> AbResult<bool> {
-        self.validate_key(key)?;
-        let storage = self.get_storage()?;
-        let full_key = self.full_key(key);
-
-        Ok(storage
-            .get_item(&full_key)
-            .map_err(|e| AbError::Storage(format!("Failed to check existence: {:?}", e)))?
-            .is_some())
-    }
-}
+use web_sys::{Request, RequestCredentials, RequestInit, RequestMode, Response};
 
 /// Browser-based time provider using JavaScript Date API
 pub struct JsTimeProvider;
@@ -444,16 +298,4 @@ impl RpcClient for CallbackRpcClient {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| AbError::Rpc("Invalid fee estimate response".into()))
     }
-}
-
-/// Encode bytes as base64 string using proper cryptographic base64
-fn base64_encode(data: &[u8]) -> String {
-    general_purpose::STANDARD.encode(data)
-}
-
-/// Decode base64 string to bytes using proper cryptographic base64
-fn base64_decode(encoded: &str) -> AbResult<Vec<u8>> {
-    general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|e| AbError::Storage(format!("Base64 decode failed: {}", e)))
 }

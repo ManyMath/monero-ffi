@@ -35,18 +35,7 @@ pub struct GetWalletData;
 
 #[derive(Debug, Clone)]
 pub struct WalletData {
-    #[allow(dead_code)]
-    pub seed: Option<String>,
-    #[allow(dead_code)]
-    pub network: Option<String>,
     pub outputs: Vec<monero_rust::WalletOutput>,
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct UpdateBalance {
-    pub confirmed: u64,
-    pub unconfirmed: u64,
 }
 
 #[derive(Debug, Clone)]
