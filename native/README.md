@@ -4,8 +4,34 @@
   (loaded by the Web Worker) and to a cdylib/staticlib for native, where `ffi_native.rs`
   exposes a C surface. Rinf is gone; the Dart side talks to it through manual
   bindings in `lib/src/ffi/`.
+- **`monero_ffi_protocol`** - the versioned CBOR envelope and the dispatcher the facades
+  mount on; see `docs/protocol.md`.
 - **`codegen`** - generates the signal surface. It is not a dependency of anything; it is
   run by hand and by `scripts/test-all.sh`.
+
+`monero_wasm` depends on the core by path: `../../../monero-rust`, the adjacent checkout,
+which has its `Cargo.toml` at its root. What a host has to do around the signals, ring
+storage above all, is in `docs/signals.md`.
+
+## Inside `monero_wasm`
+
+- `signals/mod.rs` - the signal structs: the source of truth for the surface.
+- `actors/wallet.rs` - the wallet actor: one wallet's core state, scanning, loading.
+- `actors/tx_builder.rs` - building, signing and relaying. It works on the wallet
+  actor's core state, behind one lock, because the core records rings in that state.
+- `actors/storage.rs` - sealing and opening wallet data, and deriving keys.
+- `ring_storage.rs` - the ring persister: seals the ring database and has the host
+  store it.
+- `core_rpc.rs` - the calls into the core that need a node.
+- `error_codes.rs` - the numeric code, hint and transience of every error.
+- `ffi_native.rs` - the C entry points. `ffi_web.rs` and `signal_ids.rs` are generated.
+
+The crate denies `unwrap`, `expect` and wildcard imports, and is kept free of other
+clippy warnings on native and on wasm32. Test code may unwrap and expect.
+
+On native, the actors' spawned work has to run on the thread the actors run on, because
+the scan keeps its caches in thread-locals. `hub_init` builds a single-threaded runtime
+for that reason; a host that drives the actors itself must do the same.
 
 ## The signal surface is generated
 
@@ -24,6 +50,11 @@ cargo run              # regenerate
 cargo run -- --check   # fail if the committed copies are stale
 cargo test             # the generator's own tests
 ```
+
+The Dart output is formatted with the `dart` on PATH and the Rust output with `rustfmt`,
+so `--check` compares like with like only when they are the versions the committed
+copies were generated with. After a Dart upgrade changes the formatter, regenerate and
+commit the result on its own.
 
 `cargo test` is a separate invocation because this crate has its own `[workspace]`, so the
 root workspace's `cargo test --workspace` never reaches it. `scripts/test-all.sh` runs both.

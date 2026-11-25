@@ -46,6 +46,10 @@ The `signal.send` command has no wallet handle. Its body is `{0: signal-id,
 CBOR byte string containing exactly the payload accepted by the original
 signal API. A successful completion has an empty body.
 
+The signal IDs are the constants in `monero_wasm::signal_ids`, generated from
+the signal declarations. What the signals mean, and the order a host has to use
+them in, is described in [`signals.md`](signals.md).
+
 Rust-to-Dart responses remain asynchronous and are delivered through the
 callback registered by the existing native or WebAssembly signal runtime.
 Dispatch errors are returned by the envelope transport; the original void C
