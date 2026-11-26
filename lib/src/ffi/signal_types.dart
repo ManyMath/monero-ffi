@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'signal_sender.dart';
 
@@ -73,7 +72,7 @@ class ChangeOutput {
       keyOffset: json['key_offset'] as String,
       commitmentMask: json['commitment_mask'] as String,
       subaddressIndex: si != null
-          ? ((si as List)[0] as int, (si as List)[1] as int)
+          ? ((si as List)[0] as int, si[1] as int)
           : null,
       receivedOutputBytes: json['received_output_bytes'] as String,
       keyImage: json['key_image'] as String,
@@ -155,7 +154,7 @@ class OwnedOutput {
       keyOffset: json['key_offset'] as String,
       commitmentMask: json['commitment_mask'] as String,
       subaddressIndex: si != null
-          ? ((si as List)[0] as int, (si as List)[1] as int)
+          ? ((si as List)[0] as int, si[1] as int)
           : null,
       paymentId: json['payment_id'] as String?,
       receivedOutputBytes: json['received_output_bytes'] as String,

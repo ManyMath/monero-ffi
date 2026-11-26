@@ -9,7 +9,6 @@ pub fn generate(signals: &[SignalClass]) -> String {
 
     // Header
     out.push_str("import 'dart:async';\n");
-    out.push_str("import 'dart:convert';\n");
     out.push_str("import 'signal_sender.dart';\n");
     out.push('\n');
     out.push_str("export 'signal_sender.dart' show setSignalSender;\n");
@@ -431,7 +430,7 @@ fn from_json_expr(f: &Field) -> String {
             RustType::Tuple(_) => {
                 // Uses the pre-computed `si` variable
                 format!(
-                    "{camel}:\n          si != null ? ((si as List)[0] as int, (si as List)[1] as int) : null"
+                    "{camel}:\n          si != null ? ((si as List)[0] as int, si[1] as int) : null"
                 )
             }
             RustType::Named(n) => format!(

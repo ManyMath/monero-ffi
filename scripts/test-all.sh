@@ -118,7 +118,7 @@ step "Dart analysis and tests"
 if ! command -v dart >/dev/null 2>&1; then
     echo "dart not on PATH - skipping Dart analysis and tests" >&2
 else
-    if ! (cd "$ROOT" && dart pub get && dart analyze --no-fatal-warnings); then
+    if ! (cd "$ROOT" && dart pub get && dart analyze); then
         record_failure "Dart analysis"
     fi
     if ! (cd "$ROOT" && dart test); then
